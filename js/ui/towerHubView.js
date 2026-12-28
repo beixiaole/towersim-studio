@@ -639,7 +639,7 @@ function renderSessionCard(session, activeSessionId) {
 
       <div class="tower-card-badges">
         <span class="badge ${info.isOmniscient ? "tower-badge-omni" : "tower-badge-fog"}">
-          ${info.isOmniscient ? "👁️ 全知" : "🌫️ 迷雾"}
+          ${info.isOmniscient ? "👁️ 全知" : "☁️ 迷雾"}
         </span>
         <span class="badge ${info.isClassic ? "badge-mode-classic" : "badge-mode-tower"}">
           ${info.isClassic ? "🎲 纯跑团" : "🗼 类跑团"}

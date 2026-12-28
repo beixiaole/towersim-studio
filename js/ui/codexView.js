@@ -386,8 +386,75 @@ function injectCodexV15Styles() {
       color: var(--text-muted, #8c96b2);
       overflow-wrap: anywhere;
     }
+    /* v1.6 NPC presence & first-appearance micro-badges */
+    .codex-npc-presence-row {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .codex-micro-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 10.8px;
+      font-weight: 600;
+      line-height: 1.35;
+      border: 1px solid rgba(148, 163, 184, 0.3);
+      background: rgba(148, 163, 184, 0.12);
+      color: #cbd5e1;
+      white-space: nowrap;
+    }
+    .codex-micro-badge.codex-obs-visible {
+      background: rgba(56, 217, 192, 0.12);
+      border-color: rgba(56, 217, 192, 0.36);
+      color: #99f6e4;
+    }
+    .codex-micro-badge.codex-obs-hidden {
+      background: rgba(167, 139, 250, 0.14);
+      border-color: rgba(167, 139, 250, 0.4);
+      color: #ddd6fe;
+    }
+    .codex-micro-badge.codex-obs-rumor {
+      background: rgba(245, 185, 99, 0.14);
+      border-color: rgba(245, 185, 99, 0.4);
+      color: #fde68a;
+    }
+    .codex-micro-badge.codex-first-appear {
+      background: rgba(56, 189, 248, 0.11);
+      border-color: rgba(56, 189, 248, 0.32);
+      color: #bae6fd;
+    }
   `;
   document.head.appendChild(style);
+}
+
+const OBSERVABILITY_META = {
+  visible: { icon: "👁️", label: "可见", cls: "codex-obs-visible" },
+  hidden: { icon: "🕶️", label: "潜伏暗处", cls: "codex-obs-hidden" },
+  rumor_only: { icon: "💬", label: "仅传闻", cls: "codex-obs-rumor" }
+};
+
+function renderNpcPresenceMetaBadges(npc) {
+  if (!npc || typeof npc !== "object") return "";
+  const badges = [];
+  const firstAppear = typeof npc.firstAppearance === "string" ? npc.firstAppearance.trim() : "";
+  if (firstAppear) {
+    badges.push(
+      `<span class="codex-micro-badge codex-first-appear" title="首次露面阶段：${escapeHtml(firstAppear)}">🕒 首现：${escapeHtml(firstAppear)}</span>`
+    );
+  }
+  const obsKey = typeof npc.observability === "string" ? npc.observability.trim().toLowerCase() : "";
+  if (obsKey && OBSERVABILITY_META[obsKey]) {
+    const meta = OBSERVABILITY_META[obsKey];
+    badges.push(
+      `<span class="codex-micro-badge ${meta.cls}" title="当前可观测性：${meta.label}">${meta.icon} ${meta.label}</span>`
+    );
+  }
+  if (badges.length === 0) return "";
+  return `<div class="codex-npc-presence-row">${badges.join("")}</div>`;
 }
 
 function renderPersonalHooksSection(session) {
@@ -1327,7 +1394,7 @@ function renderWorldTab(session, moduleData, access) {
     `
     : `
       <div class="codex-fog-card">
-        <div class="codex-fog-title">🌫️ 未知世界观 · 迷雾封存</div>
+        <div class="codex-fog-title">☁️ 未知世界观 · 迷雾封存</div>
         <div class="codex-fog-hint">进入高塔探索并与环境互动后，逐步解锁本世界的底层真相。</div>
         <div class="codex-fog-bars"><div class="codex-fog-bar" style="width:76%;"></div><div class="codex-fog-bar" style="width:58%;"></div></div>
       </div>
@@ -1410,7 +1477,7 @@ function renderWorldTab(session, moduleData, access) {
     `
     : `
       <div class="codex-fog-card">
-        <div class="codex-fog-title">🌫️ 规则体系尚未解锁</div>
+        <div class="codex-fog-title">☁️ 规则体系尚未解锁</div>
         <div class="codex-fog-hint">开始探索并完成首次检定后解锁完整规则说明。</div>
       </div>
     `;
@@ -1421,7 +1488,7 @@ function renderWorldTab(session, moduleData, access) {
     if (!unlocked) {
       webEntriesHtml.push(`
         <div class="codex-fog-card">
-          <div class="codex-fog-title">🌫️ 未考据世界词条 · ？？？</div>
+          <div class="codex-fog-title">☁️ 未考据世界词条 · ？？？</div>
           <div class="codex-fog-hint">在塔中探索、触发相关剧情或执行「🌐 联网考据」后解锁该设定条目。</div>
           <div class="codex-fog-bars"><div class="codex-fog-bar" style="width:66%;"></div><div class="codex-fog-bar" style="width:45%;"></div></div>
         </div>
@@ -1496,7 +1563,7 @@ function renderNpcsTab(session, moduleData, access) {
     if (!met) {
       return `
         <div class="codex-fog-card">
-          <div class="codex-fog-title">🌫️ 未知人物 · ？？？</div>
+          <div class="codex-fog-title">☁️ 未知人物 · ？？？</div>
           <div class="codex-fog-hint">在探索或交谈中遇见后解锁该人物的身份、外貌与公开情报。</div>
           <div class="codex-fog-bars">
             <div class="codex-fog-bar" style="width:72%;"></div>
@@ -1585,6 +1652,8 @@ function renderNpcsTab(session, moduleData, access) {
           </div>
         </div>
 
+        ${renderNpcPresenceMetaBadges(npc)}
+
         ${
           coreTraits.length > 0
             ? `<div style="display:flex;gap:6px;flex-wrap:wrap;">
@@ -1640,7 +1709,7 @@ function renderLocationsTab(session, moduleData, access) {
     if (!unlocked) {
       return `
         <div class="codex-fog-card">
-          <div class="codex-fog-title">🌫️ 未知地点 · 第 ${idx + 1} 幕</div>
+          <div class="codex-fog-title">☁️ 未知地点 · 第 ${idx + 1} 幕</div>
           <div class="codex-fog-hint">尚未踏足此区域 — 随着探索推进或移动至对应地点后自动解锁。</div>
           <div class="codex-fog-bars">
             <div class="codex-fog-bar" style="width:68%;"></div>
@@ -1762,7 +1831,7 @@ function renderCluesAndGearTab(session, moduleData, access) {
     if (!unlocked) {
       return `
         <div class="codex-fog-card">
-          <div class="codex-fog-title">🌫️ 未发现线索 · ？？？</div>
+          <div class="codex-fog-title">☁️ 未发现线索 · ？？？</div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
             <span class="badge badge-archivist">推荐检定：${escapeHtml(clue.requiredSkill || "感知")}</span>
             <span class="badge">难度：${escapeHtml(diffLabel)}</span>
@@ -1944,7 +2013,7 @@ export function renderCodexView() {
 
   const visionBadgeHtml = access.isOmniscient
     ? `<span class="codex-vision-badge mode-omniscient">👁️ 全知模式 · 上帝视角全部公开</span>`
-    : `<span class="codex-vision-badge mode-fog">🌫️ 迷雾模式 · 已解锁 ${access.counts.unlockedItems} / ${access.counts.totalItems} 项</span>`;
+    : `<span class="codex-vision-badge mode-fog">☁️ 迷雾模式 · 已解锁 ${access.counts.unlockedItems} / ${access.counts.totalItems} 项</span>`;
 
   let bodyHtml = "";
   if (uiState.activeSubTab === "world") {

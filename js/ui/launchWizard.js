@@ -195,7 +195,10 @@ function createInitialWizardState(preselectedMod, allModules, preselectedCardId 
     visionMode: "fog",
     ruleStrictness: 55,
     canonDeviation: 50,
-    timelineAnchor: targetMod?.timelineAnchor || ""
+    timelineAnchor: targetMod?.timelineAnchor || "",
+    enableCharacterGrowth: false,
+    enableRandomEvents: false,
+    randomEventFrequency: "medium"
   };
 }
 
@@ -798,10 +801,88 @@ function injectWizardStyles() {
       gap: 10px;
     }
 
+    /* Optional v1.6 Toggle Cards (Growth & Random Events) */
+    .lw-optional-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+      margin-top: 2px;
+    }
+
+    .lw-optional-card {
+      padding: 11px 13px;
+      border-radius: 11px;
+      background: rgba(20, 24, 38, 0.86);
+      border: 1px solid var(--border-subtle, rgba(214, 181, 118, 0.18));
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      transition: border-color 0.16s ease, background 0.16s ease;
+    }
+
+    .lw-optional-card.is-enabled-growth {
+      background: linear-gradient(145deg, rgba(56, 217, 192, 0.11), rgba(20, 24, 38, 0.94));
+      border-color: rgba(56, 217, 192, 0.45);
+    }
+
+    .lw-optional-card.is-enabled-events {
+      background: linear-gradient(145deg, rgba(245, 185, 99, 0.12), rgba(20, 24, 38, 0.94));
+      border-color: rgba(245, 185, 99, 0.45);
+    }
+
+    .lw-optional-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .lw-optional-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      cursor: pointer;
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--text-primary, #f1f5f9);
+      user-select: none;
+    }
+
+    .lw-optional-label input[type="checkbox"] {
+      width: 16px;
+      height: 16px;
+      accent-color: var(--director, #f5b963);
+      margin: 0;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    .lw-optional-desc {
+      font-size: 11.7px;
+      color: var(--text-secondary, #a8b1ca);
+      line-height: 1.48;
+      padding-left: 24px;
+    }
+
+    .lw-freq-select {
+      padding: 4px 8px !important;
+      font-size: 11.8px !important;
+      width: auto !important;
+      min-width: 82px;
+      border-radius: 7px !important;
+    }
+
+    .lw-freq-select:disabled {
+      opacity: 0.48;
+      cursor: not-allowed;
+    }
+
     @media (max-width: 740px) {
       .lw-origin-tabs,
       .lw-vision-grid,
       .lw-tuning-grid,
+      .lw-optional-grid,
       .lw-slider-grid,
       .lw-module-grid {
         grid-template-columns: 1fr;
@@ -1324,7 +1405,7 @@ function renderStep3VisionConfig(mod, st) {
       <div class="lw-vision-grid">
         <div class="lw-vision-card ${st.visionMode === "fog" ? "selected-fog" : ""}" data-lw-vision="fog" role="radio" aria-checked="${st.visionMode === "fog"}">
           <div class="lw-vision-title">
-            <span>🌫️ 迷雾模式（不显数值，图鉴随行为解锁）</span>
+            <span>☁️ 迷雾模式（不显数值，图鉴随行为解锁）</span>
             ${st.visionMode === "fog" ? `<span class="badge badge-archivist">已选择</span>` : `<span class="badge">推荐沉浸</span>`}
           </div>
           <div class="lw-vision-desc">
@@ -1390,6 +1471,42 @@ function renderStep3VisionConfig(mod, st) {
           说明：锚定进入故事的精确时间切面后，AI 导演、NPC 演员与联网考据将严格隔离此时间点之后的原著结局、黑化或阵亡剧透。
         </div>
       </div>
+
+      <div class="lw-optional-grid">
+        <div class="lw-optional-card ${st.enableCharacterGrowth ? "is-enabled-growth" : ""}" id="lw-growth-card">
+          <div class="lw-optional-head">
+            <label class="lw-optional-label" for="wizard-growth-toggle">
+              <input type="checkbox" id="wizard-growth-toggle" ${st.enableCharacterGrowth ? "checked" : ""} />
+              <span>🌱 开启人物卡成长（可选）</span>
+            </label>
+          </div>
+          <div class="lw-optional-desc">
+            获得经验升级、分配属性成长点，并可随时另存为新人物卡。
+          </div>
+        </div>
+
+        <div class="lw-optional-card ${st.enableRandomEvents ? "is-enabled-events" : ""}" id="lw-random-events-card">
+          <div class="lw-optional-head">
+            <label class="lw-optional-label" for="wizard-random-events-toggle">
+              <input type="checkbox" id="wizard-random-events-toggle" ${st.enableRandomEvents ? "checked" : ""} />
+              <span>⚔️ 开启非主线随机事件池（可选，防无聊）</span>
+            </label>
+            <select
+              id="wizard-random-event-frequency"
+              class="lw-freq-select"
+              aria-label="随机事件频率"
+              ${st.enableRandomEvents ? "" : "disabled"}
+            >
+              <option value="low" ${st.randomEventFrequency === "low" ? "selected" : ""}>低频</option>
+              <option value="medium" ${st.randomEventFrequency === "medium" ? "selected" : ""}>中频</option>
+              <option value="high" ${st.randomEventFrequency === "high" ? "selected" : ""}>高频</option>
+            </select>
+          </div>
+          <div class="lw-optional-desc">
+            可随时触发打怪、搜刮、奇遇等支线遭遇。
+          </div>
+        </div>
+      </div>
     </section>
   `;
 }
@@ -1405,12 +1522,19 @@ function getFooterSummaryHtml(mod, st) {
     parts.push(`<span class="badge badge-archivist">${escapeHtml(getCharacterSummaryText(mod, st))}</span>`);
   }
   if (st.step === "configure_vision") {
-    const visionText = st.visionMode === "omniscient" ? "👁️ 全知模式" : "🌫️ 迷雾模式";
+    const visionText = st.visionMode === "omniscient" ? "👁️ 全知模式" : "☁️ 迷雾模式";
     parts.push(
       `<span class="badge ${st.visionMode === "omniscient" ? "badge-director" : "badge-archivist"}">${visionText}</span>`
     );
     parts.push(`<span class="badge">规则 ${st.ruleStrictness}%</span>`);
     parts.push(`<span class="badge">偏离 ${st.canonDeviation}%</span>`);
+    if (st.enableCharacterGrowth) {
+      parts.push(`<span class="badge badge-archivist">🌱 角色成长</span>`);
+    }
+    if (st.enableRandomEvents) {
+      const freqText = st.randomEventFrequency === "high" ? "高频" : st.randomEventFrequency === "low" ? "低频" : "中频";
+      parts.push(`<span class="badge badge-director">⚔️ 偶遇·${freqText}</span>`);
+    }
   }
   return parts.join("");
 }
@@ -1476,7 +1600,12 @@ function handleLaunchConfirm(mod) {
     characterOrigin: st.characterOrigin,
     ruleStrictness: Number(st.ruleStrictness) || 55,
     canonDeviation: Number(st.canonDeviation) || 50,
-    timelineAnchor: String(st.timelineAnchor || "").trim()
+    timelineAnchor: String(st.timelineAnchor || "").trim(),
+    enableCharacterGrowth: Boolean(st.enableCharacterGrowth),
+    enableRandomEvents: Boolean(st.enableRandomEvents),
+    randomEventFrequency: ["low", "medium", "high"].includes(st.randomEventFrequency)
+      ? st.randomEventFrequency
+      : "medium"
   };
 
   if (st.characterOrigin === "card") {
@@ -1949,6 +2078,26 @@ function bindWizardEvents(backdrop, mod, allModules) {
 
   backdrop.querySelector("#lw-timeline-anchor")?.addEventListener("input", (e) => {
     st.timelineAnchor = e.target.value;
+  });
+
+  backdrop.querySelector("#wizard-growth-toggle")?.addEventListener("change", (e) => {
+    st.enableCharacterGrowth = Boolean(e.target.checked);
+    backdrop.querySelector("#lw-growth-card")?.classList.toggle("is-enabled-growth", st.enableCharacterGrowth);
+    updateFooterSummaryOnly(mod);
+  });
+
+  backdrop.querySelector("#wizard-random-events-toggle")?.addEventListener("change", (e) => {
+    st.enableRandomEvents = Boolean(e.target.checked);
+    backdrop.querySelector("#lw-random-events-card")?.classList.toggle("is-enabled-events", st.enableRandomEvents);
+    const freqSel = backdrop.querySelector("#wizard-random-event-frequency");
+    if (freqSel) freqSel.disabled = !st.enableRandomEvents;
+    updateFooterSummaryOnly(mod);
+  });
+
+  backdrop.querySelector("#wizard-random-event-frequency")?.addEventListener("change", (e) => {
+    const val = e.target.value;
+    st.randomEventFrequency = ["low", "medium", "high"].includes(val) ? val : "medium";
+    updateFooterSummaryOnly(mod);
   });
 }
 

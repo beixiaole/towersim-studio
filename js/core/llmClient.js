@@ -1,5 +1,7 @@
 import { getProfiles } from "./storage.js";
 
+const REASONING_EFFORT_VALUES = new Set(["auto", "off", "low", "medium", "high"]);
+
 function normalizeChatCompletionsUrl(baseUrl) {
   const clean = String(baseUrl || "").trim().replace(/\/+$/, "");
   if (!clean) return "";
@@ -7,6 +9,56 @@ function normalizeChatCompletionsUrl(baseUrl) {
     return clean;
   }
   return `${clean}/chat/completions`;
+}
+
+function normalizeModelsUrl(baseUrl) {
+  const clean = String(baseUrl || "").trim().replace(/\/+$/, "");
+  if (!clean) return "";
+  if (/\/models$/i.test(clean)) {
+    return clean;
+  }
+  if (/\/chat\/completions$/i.test(clean)) {
+    return `${clean.replace(/\/chat\/completions$/i, "")}/models`;
+  }
+  return `${clean}/models`;
+}
+
+function normalizeReasoningEffort(value) {
+  const key = String(value || "").trim().toLowerCase();
+  return REASONING_EFFORT_VALUES.has(key) ? key : "auto";
+}
+
+function extractModelList(data) {
+  let rawItems = [];
+  if (Array.isArray(data)) {
+    rawItems = data;
+  } else if (data && typeof data === "object") {
+    if (Array.isArray(data.data)) {
+      rawItems = data.data;
+    } else if (Array.isArray(data.models)) {
+      rawItems = data.models;
+    } else if (data.result && Array.isArray(data.result.models)) {
+      rawItems = data.result.models;
+    } else if (data.result && Array.isArray(data.result.data)) {
+      rawItems = data.result.data;
+    }
+  }
+
+  const seen = new Set();
+  const out = [];
+  for (const item of rawItems) {
+    let id = "";
+    if (typeof item === "string") {
+      id = item.trim();
+    } else if (item && typeof item === "object") {
+      id = String(item.id ?? item.name ?? item.model ?? "").trim();
+    }
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  out.sort((a, b) => a.localeCompare(b, "en", { sensitivity: "base" }));
+  return out;
 }
 
 function extractMessageText(data) {
@@ -49,6 +101,11 @@ function extractErrorMessage(rawText, status) {
     }
   }
   return `HTTP ${status}: 请求失败`;
+}
+
+function isReasoningRelatedError(rawText) {
+  const s = String(rawText || "").toLowerCase();
+  return /(reasoning|reasoning_effort|thinking|effort|unknown|unsupported|unrecognized|extra_forbidden)/.test(s);
 }
 
 async function sendViaProxyOrDirect(profile, payload) {
@@ -102,6 +159,58 @@ async function sendViaProxyOrDirect(profile, payload) {
   throw new Error("无法连接到 LLM 接口");
 }
 
+async function sendWithCompatibilityRetry(profile, payload) {
+  let res = await sendViaProxyOrDirect(profile, payload);
+  if (res.ok || (res.status !== 400 && res.status !== 422)) {
+    return res;
+  }
+
+  const hasReasoning = Object.prototype.hasOwnProperty.call(payload, "reasoning_effort");
+  const hasResponseFormat = Object.prototype.hasOwnProperty.call(payload, "response_format");
+
+  if (!hasReasoning && !hasResponseFormat) {
+    return res;
+  }
+
+  const retryCandidates = [];
+  if (hasReasoning && hasResponseFormat) {
+    if (isReasoningRelatedError(res.rawText)) {
+      const noReasoning = { ...payload };
+      delete noReasoning.reasoning_effort;
+      retryCandidates.push(noReasoning);
+    } else {
+      const noFormat = { ...payload };
+      delete noFormat.response_format;
+      retryCandidates.push(noFormat);
+    }
+    const strippedBoth = { ...payload };
+    delete strippedBoth.reasoning_effort;
+    delete strippedBoth.response_format;
+    retryCandidates.push(strippedBoth);
+  } else if (hasReasoning) {
+    const noReasoning = { ...payload };
+    delete noReasoning.reasoning_effort;
+    retryCandidates.push(noReasoning);
+  } else if (hasResponseFormat) {
+    const noFormat = { ...payload };
+    delete noFormat.response_format;
+    retryCandidates.push(noFormat);
+  }
+
+  for (const candidate of retryCandidates) {
+    const retryRes = await sendViaProxyOrDirect(profile, candidate);
+    if (retryRes.ok) {
+      return retryRes;
+    }
+    res = retryRes;
+    if (retryRes.status !== 400 && retryRes.status !== 422) {
+      break;
+    }
+  }
+
+  return res;
+}
+
 function buildPayload(profile, { systemPrompt, messages, jsonMode, temperature, maxTokensOverride }) {
   const formattedMessages = [];
   if (systemPrompt && String(systemPrompt).trim()) {
@@ -140,7 +249,136 @@ function buildPayload(profile, { systemPrompt, messages, jsonMode, temperature, 
     payload.response_format = { type: "json_object" };
   }
 
+  const reasoningEffort = normalizeReasoningEffort(profile?.reasoningEffort);
+  if (reasoningEffort === "low" || reasoningEffort === "medium" || reasoningEffort === "high") {
+    payload.reasoning_effort = reasoningEffort;
+  } else if (reasoningEffort === "off") {
+    payload.reasoning_effort = "none";
+  }
+
   return payload;
+}
+
+export async function fetchProviderModels({ baseUrl = "", apiKey = "" } = {}) {
+  const start = Date.now();
+  const cleanBaseUrl = String(baseUrl || "").trim();
+  const cleanApiKey = String(apiKey || "").trim();
+
+  if (!cleanBaseUrl) {
+    return {
+      ok: false,
+      models: [],
+      message: "请先填写厂商 Base URL",
+      latencyMs: 0
+    };
+  }
+
+  const endpoint = normalizeModelsUrl(cleanBaseUrl);
+  if (!endpoint || !/^https?:\/\//i.test(endpoint)) {
+    return {
+      ok: false,
+      models: [],
+      message: "Base URL 格式无效（需以 http:// 或 https:// 开头）",
+      latencyMs: 0
+    };
+  }
+
+  const canUseProxy =
+    typeof globalThis !== "undefined" &&
+    typeof globalThis.location !== "undefined" &&
+    (globalThis.location.protocol === "http:" || globalThis.location.protocol === "https:");
+
+  let shouldFallbackDirect = !canUseProxy;
+  let status = 0;
+  let rawText = "";
+  let ok = false;
+
+  try {
+    if (canUseProxy) {
+      try {
+        const proxyRes = await fetch("/api/llm-models", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            baseUrl: cleanBaseUrl,
+            apiKey: cleanApiKey
+          })
+        });
+
+        const isOurProxy = proxyRes.headers.get("X-TRPG-Proxy") === "1";
+        if (isOurProxy || (proxyRes.status !== 404 && proxyRes.status !== 405)) {
+          ok = proxyRes.ok;
+          status = proxyRes.status;
+          rawText = await proxyRes.text();
+        } else {
+          shouldFallbackDirect = true;
+        }
+      } catch {
+        shouldFallbackDirect = true;
+      }
+    }
+
+    if (shouldFallbackDirect) {
+      const headers = { Accept: "application/json" };
+      if (cleanApiKey) {
+        headers.Authorization = `Bearer ${cleanApiKey}`;
+      }
+      const directRes = await fetch(endpoint, {
+        method: "GET",
+        headers
+      });
+      ok = directRes.ok;
+      status = directRes.status;
+      rawText = await directRes.text();
+    }
+
+    const latencyMs = Date.now() - start;
+    if (!ok) {
+      return {
+        ok: false,
+        models: [],
+        message: extractErrorMessage(rawText, status),
+        latencyMs
+      };
+    }
+
+    let data = null;
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      return {
+        ok: false,
+        models: [],
+        message: "模型列表接口返回 200 但内容不是有效的 JSON",
+        latencyMs
+      };
+    }
+
+    const models = extractModelList(data);
+    if (models.length === 0) {
+      return {
+        ok: false,
+        models: [],
+        message: "接口连接成功，但未返回任何可用模型名称",
+        latencyMs
+      };
+    }
+
+    return {
+      ok: true,
+      models,
+      message: `已获取 ${models.length} 个可用模型`,
+      latencyMs
+    };
+  } catch (err) {
+    const latencyMs = Date.now() - start;
+    return {
+      ok: false,
+      models: [],
+      message: `获取模型列表失败：${err?.message || String(err)}`,
+      latencyMs
+    };
+  }
 }
 
 export async function callLLM({
@@ -162,17 +400,7 @@ export async function callLLM({
   }
 
   const payload = buildPayload(profile, { systemPrompt, messages, jsonMode, temperature });
-  let res = await sendViaProxyOrDirect(profile, payload);
-
-  // Some OpenAI-compatible providers reject response_format: { type: "json_object" }
-  if (!res.ok && jsonMode && (res.status === 400 || res.status === 422)) {
-    const retryPayload = { ...payload };
-    delete retryPayload.response_format;
-    const retryRes = await sendViaProxyOrDirect(profile, retryPayload);
-    if (retryRes.ok) {
-      res = retryRes;
-    }
-  }
+  const res = await sendWithCompatibilityRetry(profile, payload);
 
   if (!res.ok) {
     throw new Error(extractErrorMessage(res.rawText, res.status));
@@ -219,7 +447,7 @@ export async function testConnection(profile) {
       maxTokensOverride: 16
     });
 
-    const res = await sendViaProxyOrDirect(profile, payload);
+    const res = await sendWithCompatibilityRetry(profile, payload);
     const latencyMs = Date.now() - start;
 
     if (!res.ok) {

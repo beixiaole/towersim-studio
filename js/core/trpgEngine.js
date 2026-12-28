@@ -17,6 +17,7 @@ import {
   getActiveBodyDebuffs,
   getActiveBodyAugments,
   computeBodyAugmentBonus,
+  awardSessionExp,
   TOOL_DEFINITIONS,
   executeToolCall
 } from "./diceAndTools.js";
@@ -186,16 +187,99 @@ function getCurrentChapter(session, moduleData) {
   return chapters[idx];
 }
 
-function getPresentNpcs(session, moduleData) {
+export function classifyNpcPresence(session, moduleData) {
   const npcs = Array.isArray(moduleData?.npcs) ? moduleData.npcs : [];
   const playingAsNpcId = session?.playingAsNpcId || null;
-  return npcs.filter((npc) => {
-    if (playingAsNpcId && npc.id === playingAsNpcId) return false;
-    const st = session.npcStates?.[npc.id];
-    if (st?.isPlayerControlled) return false;
-    if (!st) return npc.initialLocation === session.currentLocation;
-    return st.alive !== false && st.location === session.currentLocation;
-  });
+  const currentChapterIndex = Math.max(0, Number(session?.currentChapterIndex) || 0);
+  const currentLocation = String(session?.currentLocation || "").trim();
+
+  const visibleNpcs = [];
+  const hiddenHereNpcs = [];
+  const offstageNpcs = [];
+  const notYetIntroducedNpcs = [];
+
+  for (const npc of npcs) {
+    if (!npc || typeof npc !== "object") continue;
+    if (playingAsNpcId && npc.id === playingAsNpcId) continue;
+    const st = session?.npcStates?.[npc.id];
+    if (st?.isPlayerControlled) continue;
+    if (st && st.alive === false) continue;
+
+    const rawAppIdx = Number(npc.appearanceChapterIndex);
+    const appearanceChapterIndex = Number.isFinite(rawAppIdx) && rawAppIdx >= 0 ? Math.floor(rawAppIdx) : 0;
+    if (appearanceChapterIndex > currentChapterIndex) {
+      notYetIntroducedNpcs.push(npc);
+      continue;
+    }
+
+    const npcLoc = String(st?.location ?? npc.initialLocation ?? "").trim();
+    const observability =
+      npc.observability === "hidden" || npc.observability === "rumor_only" ? npc.observability : "visible";
+    const isRevealed = Boolean(st?.revealed === true);
+
+    if (npcLoc && npcLoc === currentLocation) {
+      if ((observability === "hidden" || observability === "rumor_only") && !isRevealed) {
+        hiddenHereNpcs.push(npc);
+      } else {
+        visibleNpcs.push(npc);
+      }
+    } else {
+      offstageNpcs.push(npc);
+    }
+  }
+
+  return {
+    visibleNpcs,
+    hiddenHereNpcs,
+    offstageNpcs,
+    notYetIntroducedNpcs
+  };
+}
+
+function buildPresenceIsolationPromptLines(presence, session = null) {
+  const visible = Array.isArray(presence?.visibleNpcs) ? presence.visibleNpcs : [];
+  const hidden = Array.isArray(presence?.hiddenHereNpcs) ? presence.hiddenHereNpcs : [];
+  const offstage = Array.isArray(presence?.offstageNpcs) ? presence.offstageNpcs : [];
+  const notYet = Array.isArray(presence?.notYetIntroducedNpcs) ? presence.notYetIntroducedNpcs : [];
+
+  const lines = [];
+  lines.push(
+    visible.length > 0
+      ? `【当前时间段可观测在场人物（仅允许这些人直接露面、发声或被玩家感知）】：${visible
+          .map((n) => `${n.name}(id:${n.id}${n.role ? `·${n.role}` : ""})`)
+          .join("、")}`
+      : "【当前时间段可观测在场人物】：无（当前场景内没有任何可直接露面、发声或被感知的 NPC，请专注环境、线索与玩家行动）"
+  );
+
+  const blacklistItems = [];
+  for (const n of notYet) {
+    const chHint = Number.isFinite(Number(n.appearanceChapterIndex)) ? `第${Number(n.appearanceChapterIndex) + 1}章后登场` : "尚未登场";
+    blacklistItems.push(`${n.name}(id:${n.id}，禁止原因：${n.firstAppearance ? `未到初登场节点「${n.firstAppearance}」` : chHint})`);
+  }
+  for (const n of hidden) {
+    const obsLabel = n.observability === "rumor_only" ? "目前仅限传闻、未现身" : "处于隐藏潜伏态、未被揭露";
+    blacklistItems.push(`${n.name}(id:${n.id}，禁止原因：${obsLabel})`);
+  }
+  for (const n of offstage) {
+    const loc = session?.npcStates?.[n.id]?.location || n.initialLocation || "其他区域";
+    blacklistItems.push(`${n.name}(id:${n.id}，禁止原因：当前身处【${loc}】，不在现场)`);
+  }
+
+  if (blacklistItems.length > 0) {
+    lines.push(
+      `【严禁在当前时间段露面、发声、传音或被玩家直接感知的人物黑名单】：${blacklistItems.join("；")}`
+    );
+  } else {
+    lines.push("【严禁在当前时间段露面、发声、传音或被玩家直接感知的人物黑名单】：无");
+  }
+  lines.push(
+    "【防穿帮硬性铁律】绝不允许因为原著记忆、惯性联想或剧情便利，把黑名单中的人物强行拉进当前场景、让他们突然开口/传音/露面，也不要在 speakingNpcIds 中填写任何黑名单 ID。"
+  );
+  return lines;
+}
+
+function getPresentNpcs(session, moduleData) {
+  return classifyNpcPresence(session, moduleData).visibleNpcs;
 }
 
 function getUndiscoveredCluesHere(session, moduleData) {
@@ -249,6 +333,8 @@ function ensureSessionV2Shape(session, mod) {
   session.memory.lastLongTermSummaryTurn = Number.isFinite(lastLTS) && lastLTS >= 0 ? lastLTS : 0;
   if (!Array.isArray(session.memory.recentToolLogs)) session.memory.recentToolLogs = [];
   if (!Array.isArray(session.memory.webSearchLogs)) session.memory.webSearchLogs = [];
+  if (!Array.isArray(session.memory.divergenceAlerts)) session.memory.divergenceAlerts = [];
+  if (typeof session.memory.activeTemporaryCorrection !== "string") session.memory.activeTemporaryCorrection = "";
   if (!Array.isArray(session.currentOptions)) session.currentOptions = [];
   const rSeed = Math.round(Number(session.optionsRefreshSeed));
   session.optionsRefreshSeed = Number.isFinite(rSeed) && rSeed >= 0 ? rSeed : 0;
@@ -258,6 +344,36 @@ function ensureSessionV2Shape(session, mod) {
   session.player.inventory = session.player.inventory
     .map((item) => normalizeInventoryItem(item))
     .filter(Boolean);
+
+  // TowerSim v1.6 optional character growth & random side event defaults
+  session.enableCharacterGrowth = session.enableCharacterGrowth === true;
+  if (!session.growth || typeof session.growth !== "object") {
+    session.growth = {
+      level: 1,
+      exp: 0,
+      nextLevelExp: 100,
+      skillPoints: 0,
+      totalExp: 0,
+      milestones: []
+    };
+  }
+  session.growth.level = Math.max(1, Math.round(Number(session.growth.level) || 1));
+  session.growth.exp = Math.max(0, Math.round(Number(session.growth.exp) || 0));
+  session.growth.nextLevelExp = Math.max(40, Math.round(Number(session.growth.nextLevelExp) || 100 + (session.growth.level - 1) * 40));
+  session.growth.skillPoints = Math.max(0, Math.round(Number(session.growth.skillPoints) || 0));
+  session.growth.totalExp = Math.max(0, Math.round(Number(session.growth.totalExp) || 0));
+  if (!Array.isArray(session.growth.milestones)) session.growth.milestones = [];
+
+  session.enableRandomEvents = session.enableRandomEvents === true;
+  session.randomEventFrequency =
+    session.randomEventFrequency === "low" || session.randomEventFrequency === "high"
+      ? session.randomEventFrequency
+      : "medium";
+  const cd = Math.round(Number(session.randomEventCooldown));
+  session.randomEventCooldown = Number.isFinite(cd) && cd >= 0 ? cd : 0;
+  if (session.openingSource !== "synthesized" && session.openingSource !== "adapted_from_text") {
+    session.openingSource = mod?.openingSource === "synthesized" ? "synthesized" : "adapted_from_text";
+  }
 
   // TowerSim v3.0 session defaults (100% backward compatible with v2 sessions)
   const cleanTitle = stripAngleBrackets(mod?.title || "未命名模组");
@@ -702,7 +818,9 @@ export function buildActorSystemPrompt({
   canonDeviation = 50,
   personalHooks = [],
   worldlineEvents = [],
-  relationshipTimeline = []
+  relationshipTimeline = [],
+  npcPresence = null,
+  session = null
 }) {
   const rp = npc?.rpProfile && typeof npc.rpProfile === "object" ? npc.rpProfile : null;
   const knownFacts = Array.isArray(npcState?.knownFacts) ? npcState.knownFacts : npc.knownFacts || [];
@@ -821,6 +939,10 @@ export function buildActorSystemPrompt({
 
   if (sceneHint) {
     lines.push(`现场肉眼可见情况：${sceneHint}`);
+  }
+
+  if (npcPresence && typeof npcPresence === "object") {
+    lines.push(...buildPresenceIsolationPromptLines(npcPresence, session));
   }
 
   lines.push(
@@ -960,6 +1082,12 @@ export function createSessionFromModule(rawModuleData, launchOptions = {}) {
   const ruleStrictness = clampNumber(opts.ruleStrictness, 0, 100, 55);
   const canonDeviation = clampNumber(opts.canonDeviation, 0, 100, 50);
   const timelineAnchor = String(opts.timelineAnchor ?? mod.timelineAnchor ?? "").trim();
+  const enableCharacterGrowth = opts.enableCharacterGrowth === true;
+  const enableRandomEvents = opts.enableRandomEvents === true;
+  const randomEventFrequency =
+    opts.randomEventFrequency === "low" || opts.randomEventFrequency === "high"
+      ? opts.randomEventFrequency
+      : "medium";
 
   // Default player template baseline
   let characterOrigin = "guided_new";
@@ -1140,20 +1268,64 @@ export function createSessionFromModule(rawModuleData, launchOptions = {}) {
     playingAsNpcId
   });
 
-  const openingText =
-    mod.openingNarration ||
-    mod.summary ||
-    `你来到了【${initialLocation}】，新的探索即将展开。`;
+  // Smart opening narration inspection & safe synthesis (never pulls in hidden/offstage/unintroduced NPCs!)
+  const openingPresence = classifyNpcPresence(
+    {
+      currentChapterIndex: initialChapterIndex,
+      currentLocation: initialLocation,
+      playingAsNpcId,
+      npcStates
+    },
+    mod
+  );
+  const rawOpening = String(mod.openingNarration || "").trim();
+  const looksLikeDryOutline =
+    !rawOpening ||
+    rawOpening.length < 30 ||
+    /^(大纲|简介|梗概|章节摘要|本模组|TODO|待补充|\[待)/i.test(rawOpening) ||
+    /(?:^\s*[-*•]\s+.+\n){2,}/m.test(rawOpening);
+
+  let openingText = rawOpening;
+  let openingSource = mod.openingSource === "synthesized" ? "synthesized" : "adapted_from_text";
+
+  if (looksLikeDryOutline) {
+    const chTitle = mod.chapters?.[initialChapterIndex]?.title || "序幕";
+    const chObj = String(mod.chapters?.[initialChapterIndex]?.objective || "探明眼前处境并迈出第一步").trim();
+    const visibleNames = openingPresence.visibleNpcs.map((n) => n.name).slice(0, 3);
+    const visibleSceneClause =
+      visibleNames.length > 0
+        ? `不远处，${visibleNames.join("、")}正身处这片区域之中，各自的视线与动静在微妙的气流里交错。`
+        : "四周暂时空无其他可辨识的身影，唯有环境本身的细节与寂静回应着你的呼吸。";
+    const anchorClause = timelineAnchor
+      ? `此时此刻，一切仍停留在「${timelineAnchor}」的节点之上，未来的波澜尚未落定。`
+      : "新的因果刚刚起笔，接下来会发生什么尚未有人能断言。";
+    const worldSnippet = String(mod.summary || mod.worldSetting || "").replace(/\s+/g, " ").trim().slice(0, 72);
+    openingText = [
+      `【${chTitle} · ${initialLocation}】`,
+      worldSnippet ? `${worldSnippet}${/[。！？]$/.test(worldSnippet) ? "" : "。"}` : "",
+      `作为「${player.name}」（${player.occupation}），你此刻已置身于【${initialLocation}】。${anchorClause}`,
+      visibleSceneClause,
+      `眼前最迫切的目标是：${chObj.replace(/[。！？]+$/, "")}。你准备如何迈出这第一手？`
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+    openingSource = "synthesized";
+    mod.openingSource = "synthesized";
+  }
 
   const history = [];
   if (systemOpeningNote) {
-    const visionTag = visionMode === "omniscient" ? "👁️ 全知模式" : "🌫️ 迷雾探索模式";
+    const visionTag = visionMode === "omniscient" ? "👁️ 全知模式" : "☁️ 迷雾探索模式";
     const anchorTag = timelineAnchor ? `｜⏳ 时间线锁定：${timelineAnchor}` : "";
+    const growthTag = enableCharacterGrowth ? "｜✨ 人物成长已开启" : "";
+    const reTag = enableRandomEvents
+      ? `｜⚔️ 随机遭遇(${randomEventFrequency === "high" ? "高频" : randomEventFrequency === "low" ? "低频" : "中频"})`
+      : "";
     history.push({
       id: makeId("msg"),
       turn: 0,
       role: "system",
-      content: `${systemOpeningNote}\n🧭 视野：${visionTag}｜规则严格度 ${ruleStrictness}｜原著偏离度 ${canonDeviation}${anchorTag}`,
+      content: `${systemOpeningNote}\n🧭 视野：${visionTag}｜规则严格度 ${ruleStrictness}｜原著偏离度 ${canonDeviation}${anchorTag}${growthTag}${reTag}`,
       timestamp: nowIso()
     });
   }
@@ -1162,6 +1334,7 @@ export function createSessionFromModule(rawModuleData, launchOptions = {}) {
     turn: 0,
     role: "director",
     content: openingText,
+    meta: { openingSource },
     timestamp: nowIso()
   });
 
@@ -1201,6 +1374,19 @@ export function createSessionFromModule(rawModuleData, launchOptions = {}) {
     ruleStrictness,
     canonDeviation,
     timelineAnchor,
+    openingSource,
+    enableCharacterGrowth,
+    growth: {
+      level: 1,
+      exp: 0,
+      nextLevelExp: 100,
+      skillPoints: 0,
+      totalExp: 0,
+      milestones: []
+    },
+    enableRandomEvents,
+    randomEventFrequency,
+    randomEventCooldown: 0,
     codexUnlocked,
     turnCount: 0,
     optionsRefreshSeed: 0,
@@ -1218,6 +1404,8 @@ export function createSessionFromModule(rawModuleData, launchOptions = {}) {
       longTermFacts: [],
       worldlineEvents: [],
       relationshipTimeline: [],
+      divergenceAlerts: [],
+      activeTemporaryCorrection: "",
       lastLongTermSummaryTurn: 0,
       recentToolLogs: [],
       webSearchLogs: []
@@ -2310,11 +2498,54 @@ function buildOfflineLongTermSummary({ session, moduleData }) {
 
   const relationshipTimeline = mergeRelationshipTimelineList(existingRel, candidateRels);
 
+  // Heuristic major divergence evaluation for offline mode
+  const deadCount = Object.values(session.npcStates || {}).filter((s) => s && s.alive === false).length;
+  const extremeAffCount = Object.values(session.npcStates || {}).filter(
+    (s) => s && (Number(s.affection) <= -40 || Number(s.affection) >= 70)
+  ).length;
+  let divergenceLevel = "none";
+  let divergenceReason = "当前剧情推进仍处于合理因果轨道内，暂未检测到需要强干预的重大偏移。";
+  let temporaryCorrection = "";
+
+  if (deadCount > 0 || (canonDev >= 75 && worldlineEvents.length >= 3) || (chapterIdx >= 2 && discoveredNames.length === 0)) {
+    divergenceLevel = "major";
+    divergenceReason = deadCount > 0
+      ? `已有 ${deadCount} 名关键角色阵亡，原著既定关系链与后续事件触发条件发生重大改写。`
+      : canonDev >= 75 && worldlineEvents.length >= 3
+        ? `当前已累积 ${worldlineEvents.length} 条不可逆世界线事件且偏离度倾向较高（${canonDev}/100），主线正走向全新分支。`
+        : "章节推进显著快于关键线索收集进度，后续真相链条可能出现断层或失真。";
+    temporaryCorrection = deadCount > 0
+      ? "严禁让已阵亡角色重新现身或发声；请围绕其遗留后果、势力空缺与替代线索自然推进后续章节。"
+      : chapterIdx >= 2 && discoveredNames.length === 0
+        ? "后续 2-3 轮请在当前场景内自然补充可验证的关键线索入口与环境提示，帮助剧情重新接轨核心悬疑。"
+        : "请保留已确认的蝴蝶效应后果，并在推进中重新锚定当前章节核心矛盾与在场人物的合理动机，避免脱离世界观底层逻辑。";
+  } else if (
+    extremeAffCount > 0 ||
+    session.characterOrigin === "existing_npc" ||
+    (session.characterOrigin === "card" && turn >= 3)
+  ) {
+    divergenceLevel = "mild";
+    divergenceReason = extremeAffCount > 0
+      ? `部分人物好感度出现剧烈波动（${extremeAffCount} 位），局部关系走向与原著默认状态出现轻度偏移。`
+      : session.characterOrigin === "existing_npc"
+        ? `由玩家附身扮演「${session.player?.name}」，角色视角与互动选择正在带来轻度蝴蝶效应。`
+        : `跨界人物卡「${session.player?.name}」的介入正在引发温和的支线与人际偏移。`;
+    temporaryCorrection = "请在保持世界观规律与时间线锚点不变的前提下，尊重当前已变化的人物态度，切勿强行把 NPC 拉回初始好感或无视玩家既有成就。";
+  }
+
+  const majorDivergenceCheck = {
+    hasMajorDivergence: divergenceLevel !== "none",
+    divergenceLevel,
+    reason: divergenceReason,
+    temporaryCorrection
+  };
+
   return {
     chronicle: chronicleParts.join("\n"),
     facts,
     worldlineEvents,
-    relationshipTimeline
+    relationshipTimeline,
+    majorDivergenceCheck
   };
 }
 
@@ -2337,6 +2568,7 @@ async function executeLongTermSummary({ session, moduleData, bindings, emitStage
   let facts = [];
   let worldlineEvents = [];
   let relationshipTimeline = [];
+  let majorDivergenceCheck = null;
   let usedMock = true;
 
   const offlineFallback = buildOfflineLongTermSummary({ session, moduleData: mod });
@@ -2344,7 +2576,7 @@ async function executeLongTermSummary({ session, moduleData, bindings, emitStage
   if (engineId) {
     const sysPrompt = [
       "你是塔模拟 (TowerSim Studio) 的【🧠 长期记忆总结引擎】。",
-      "你的职责是将既往长期编年史（longTermChronicle）、历轮总结（turnSummaries）、既有世界线大事记与人物关系时间轴整编为清晰的分层长期记忆档案。",
+      "你的职责是将既往长期编年史（longTermChronicle）、历轮总结（turnSummaries）、既有世界线大事记与人物关系时间轴整编为清晰的分层长期记忆档案，并评估当前剧情是否相对原著脉络/时间线锚点/因果逻辑发生重大偏移，给出临时校准建议。",
       session.visionMode === "fog"
         ? "【迷雾模式防剧透铁律】严禁凭空推测或提前泄露玩家尚未亲眼查明的幕后真相与未来剧情！"
         : "请保留已确认的因果脉络与关键节点。",
@@ -2370,7 +2602,13 @@ async function executeLongTermSummary({ session, moduleData, bindings, emitStage
             trustDelta: 10,
             note: "关系变化原因简述"
           }
-        ]
+        ],
+        majorDivergenceCheck: {
+          hasMajorDivergence: false,
+          divergenceLevel: "none | mild | major",
+          reason: "简要说明是否出现重大偏移/逻辑穿帮/原著脱节（1句话）",
+          temporaryCorrection: "若为 mild 或 major，给出 1-2 句可直接注入后续 Director 的临时校准指令；若为 none 留空字符串"
+        }
       })
     ].join("\n");
 
@@ -2437,6 +2675,19 @@ async function executeLongTermSummary({ session, moduleData, bindings, emitStage
             Array.isArray(parsed.relationshipTimeline) && parsed.relationshipTimeline.length > 0
               ? mergeRelationshipTimelineList(session.memory?.relationshipTimeline || [], parsed.relationshipTimeline)
               : offlineFallback.relationshipTimeline;
+          if (parsed.majorDivergenceCheck && typeof parsed.majorDivergenceCheck === "object") {
+            const rawLvl = String(parsed.majorDivergenceCheck.divergenceLevel || "").trim().toLowerCase();
+            const divergenceLevel = rawLvl === "major" || rawLvl === "mild" ? rawLvl : "none";
+            const hasMajor = Boolean(parsed.majorDivergenceCheck.hasMajorDivergence) || divergenceLevel !== "none";
+            majorDivergenceCheck = {
+              hasMajorDivergence: hasMajor,
+              divergenceLevel: hasMajor && divergenceLevel === "none" ? "mild" : divergenceLevel,
+              reason: String(parsed.majorDivergenceCheck.reason || "").trim() || offlineFallback.majorDivergenceCheck.reason,
+              temporaryCorrection: String(parsed.majorDivergenceCheck.temporaryCorrection || "").trim()
+            };
+          } else {
+            majorDivergenceCheck = offlineFallback.majorDivergenceCheck;
+          }
           usedMock = false;
         }
       }
@@ -2452,7 +2703,12 @@ async function executeLongTermSummary({ session, moduleData, bindings, emitStage
     facts = offlineFallback.facts;
     worldlineEvents = offlineFallback.worldlineEvents;
     relationshipTimeline = offlineFallback.relationshipTimeline;
+    majorDivergenceCheck = offlineFallback.majorDivergenceCheck;
     usedMock = true;
+  }
+
+  if (!majorDivergenceCheck) {
+    majorDivergenceCheck = offlineFallback.majorDivergenceCheck;
   }
 
   session.memory.longTermChronicle = chronicle;
@@ -2461,10 +2717,45 @@ async function executeLongTermSummary({ session, moduleData, bindings, emitStage
   session.memory.relationshipTimeline = relationshipTimeline;
   session.memory.lastLongTermSummaryTurn = turn;
 
+  if (!Array.isArray(session.memory.divergenceAlerts)) {
+    session.memory.divergenceAlerts = [];
+  }
+  if (typeof session.memory.activeTemporaryCorrection !== "string") {
+    session.memory.activeTemporaryCorrection = "";
+  }
+  if (majorDivergenceCheck.hasMajorDivergence) {
+    const alertId = `div_${turn}_${majorDivergenceCheck.divergenceLevel}`;
+    const exists = session.memory.divergenceAlerts.some(
+      (a) => a && a.turn === turn && a.level === majorDivergenceCheck.divergenceLevel && a.reason === majorDivergenceCheck.reason
+    );
+    if (!exists) {
+      session.memory.divergenceAlerts.push({
+        id: alertId,
+        turn,
+        level: majorDivergenceCheck.divergenceLevel,
+        reason: majorDivergenceCheck.reason,
+        suggestion: majorDivergenceCheck.temporaryCorrection,
+        resolved: false
+      });
+      if (session.memory.divergenceAlerts.length > 20) {
+        session.memory.divergenceAlerts = session.memory.divergenceAlerts.slice(-20);
+      }
+    }
+    if (majorDivergenceCheck.temporaryCorrection) {
+      session.memory.activeTemporaryCorrection = majorDivergenceCheck.temporaryCorrection;
+    }
+  }
+
   if (typeof emitStage === "function") {
+    const divLabel =
+      majorDivergenceCheck.divergenceLevel === "major"
+        ? " · ⚠️ 重大偏移"
+        : majorDivergenceCheck.divergenceLevel === "mild"
+          ? " · 轻度偏移"
+          : "";
     emitStage(
       "long_term_summary",
-      `🧠 长期记忆已更新至第 ${turn} 轮（${facts.length} 条事实 · ${worldlineEvents.length} 条世界线事件 · ${relationshipTimeline.length} 条关系节点${usedMock ? " · 离线整编" : ""}）`
+      `🧠 长期记忆已更新至第 ${turn} 轮（${facts.length} 条事实 · ${worldlineEvents.length} 条世界线事件 · ${relationshipTimeline.length} 条关系节点${divLabel}${usedMock ? " · 离线整编" : ""}）`
     );
   }
 
@@ -2474,6 +2765,7 @@ async function executeLongTermSummary({ session, moduleData, bindings, emitStage
     facts,
     worldlineEvents,
     relationshipTimeline,
+    majorDivergenceCheck,
     turn,
     usedMock
   };
@@ -3669,7 +3961,8 @@ async function runActorForNpc({
   checkDetail,
   activeDebuffs,
   bindings,
-  emitStage
+  emitStage,
+  npcPresence = null
 }) {
   const hasDeepRp = Boolean(npc?.rpProfile && typeof npc.rpProfile === "object");
   emitStage(
@@ -3688,7 +3981,9 @@ async function runActorForNpc({
       canonDeviation: session.canonDeviation,
       personalHooks: session.player?.personalHooks || [],
       worldlineEvents: session.memory?.worldlineEvents || [],
-      relationshipTimeline: session.memory?.relationshipTimeline || []
+      relationshipTimeline: session.memory?.relationshipTimeline || [],
+      npcPresence,
+      session
     });
 
     const actorMessages = [
@@ -4053,8 +4348,10 @@ export async function runTrpgTurn({ session, moduleData, playerInput, pendingRol
   emitStage("director", "🎬 剧情导演正在结合部位伤势/装备、检定结果与模组真相编排叙事...");
 
   const currentChapter = getCurrentChapter(session, mod);
-  const presentNpcs = getPresentNpcs(session, mod);
+  const npcPresence = classifyNpcPresence(session, mod);
+  const presentNpcs = npcPresence.visibleNpcs;
   const cluesHereNow = getUndiscoveredCluesHere(session, mod);
+  const activeTempCorrection = String(session.memory?.activeTemporaryCorrection || "").trim();
   const recentHistoryForDirector = session.history
     .slice(-10)
     .map((h) => `[${h.role}${h.speaker ? ":" + h.speaker : ""}] ${h.content}`)
@@ -4064,6 +4361,7 @@ export async function runTrpgTurn({ session, moduleData, playerInput, pendingRol
 
   if (bindings.director) {
     const antiSpoilerDirective = formatTimelineAntiSpoilerDirective(session.timelineAnchor);
+    const presenceLines = buildPresenceIsolationPromptLines(npcPresence, session);
     const directorSystemPrompt = [
       "你是塔模拟 (TowerSim Studio) 的【🎬 剧情推进引擎（Plot Director / GM 叙事者）】。",
       `当前游玩模式：${isClassic ? "经典纯跑团 (COC7)" : "塔模拟类跑团 (2d6分层判定，包含「代价成功」机制)"}。`,
@@ -4075,6 +4373,10 @@ export async function runTrpgTurn({ session, moduleData, playerInput, pendingRol
       formatRuleStrictnessGuideline(session.ruleStrictness),
       formatCanonDeviationGuideline(session.canonDeviation),
       ...(antiSpoilerDirective ? [antiSpoilerDirective] : []),
+      ...presenceLines,
+      ...(activeTempCorrection
+        ? [`【⚡ 临时偏移校准指令（最高优先级纠偏，请在后续叙事中自然落实）】${activeTempCorrection}`]
+        : []),
       ...formatPersonalHooksPromptLines(session.player?.personalHooks),
       ...formatLayeredMemoryPromptLines(session),
       ...(activeRoll
@@ -4147,6 +4449,13 @@ export async function runTrpgTurn({ session, moduleData, playerInput, pendingRol
         role: n.role,
         affection: session.npcStates?.[n.id]?.affection ?? n.affection
       })),
+      npcPresenceGuard: {
+        visibleNpcIds: npcPresence.visibleNpcs.map((n) => n.id),
+        forbiddenHiddenHereIds: npcPresence.hiddenHereNpcs.map((n) => n.id),
+        forbiddenOffstageIds: npcPresence.offstageNpcs.map((n) => n.id),
+        forbiddenNotYetIntroducedIds: npcPresence.notYetIntroducedNpcs.map((n) => n.id)
+      },
+      activeTemporaryCorrection: activeTempCorrection || null,
       undiscoveredCluesHere: cluesHereNow.map((c) => ({
         id: c.id,
         title: c.title,
@@ -4344,11 +4653,21 @@ export async function runTrpgTurn({ session, moduleData, playerInput, pendingRol
   turnEntries.push(directorEntry);
 
   // =====================================================================
-  // STAGE 3: ACTOR (🎭 Roleplay Actor: STRICT Information Isolation & Exclude playingAsNpcId!)
+  // STAGE 3: ACTOR (🎭 Roleplay Actor: STRICT Presence & Info Isolation Hard Guard!)
   // =====================================================================
-  const presentNpcIdSet = new Set(presentNpcs.map((n) => n.id));
-  const validSpeakingNpcIds = [...new Set(directorOut.speakingNpcIds || [])]
-    .filter((id) => presentNpcIdSet.has(id) && id !== session.playingAsNpcId)
+  const stage3Presence = classifyNpcPresence(session, mod);
+  const visibleNpcIdSet = new Set(stage3Presence.visibleNpcs.map((n) => n.id));
+  const rawRequestedSpeakerIds = [...new Set(directorOut.speakingNpcIds || [])];
+  const blockedSpeakerIds = rawRequestedSpeakerIds.filter(
+    (id) => !visibleNpcIdSet.has(id) || id === session.playingAsNpcId
+  );
+  if (blockedSpeakerIds.length > 0) {
+    const npcNameById = new Map((mod.npcs || []).map((n) => [n.id, n.name]));
+    const blockedNames = blockedSpeakerIds.map((id) => npcNameById.get(id) || id).join("、");
+    emitStage("actor", `🛡️ [在场硬守卫] 已拦截非当前可观测人物强行发言：${blockedNames}`);
+  }
+  const validSpeakingNpcIds = rawRequestedSpeakerIds
+    .filter((id) => visibleNpcIdSet.has(id) && id !== session.playingAsNpcId)
     .slice(0, 2);
 
   const actorReplies = [];
@@ -4358,7 +4677,7 @@ export async function runTrpgTurn({ session, moduleData, playerInput, pendingRol
     )?.exec?.detail || null;
 
   if (validSpeakingNpcIds.length === 0) {
-    emitStage("actor", "🎭 当前场景无发言角色，跳过角色扮演阶段");
+    emitStage("actor", "🎭 当前场景无可观测发言角色，跳过角色扮演阶段");
   } else {
     const isolatedDialogMessages = session.history
       .filter((h) => h.role === "player" || h.role === "actor")
@@ -4369,7 +4688,7 @@ export async function runTrpgTurn({ session, moduleData, playerInput, pendingRol
       }));
 
     for (const npcId of validSpeakingNpcIds) {
-      const npc = presentNpcs.find((n) => n.id === npcId);
+      const npc = stage3Presence.visibleNpcs.find((n) => n.id === npcId);
       if (!npc || npc.id === session.playingAsNpcId) continue;
       const npcState = session.npcStates[npc.id] || {
         location: session.currentLocation,
@@ -4388,7 +4707,8 @@ export async function runTrpgTurn({ session, moduleData, playerInput, pendingRol
         checkDetail,
         activeDebuffs: activeDebuffsPre,
         bindings,
-        emitStage
+        emitStage,
+        npcPresence: stage3Presence
       });
 
       const actorEntry = {
@@ -4729,6 +5049,61 @@ export async function runTrpgTurn({ session, moduleData, playerInput, pendingRol
     args: r.args,
     result: formatToolSummaryForCard(r.tool, r.exec, r.args, session.visionMode)
   }));
+  // Optional Character Growth EXP Settlement (15-55 EXP per turn when enabled)
+  if (session.enableCharacterGrowth === true) {
+    let expGain = 15;
+    const expReasons = ["推进回合"];
+    if (checkDetail) {
+      if (checkDetail.tier === "critical" || checkDetail.tier === "extreme") {
+        expGain += 18;
+        expReasons.push(`检定${checkDetail.outcome}`);
+      } else if (checkDetail.passed) {
+        expGain += 12;
+        expReasons.push("检定成功");
+      } else {
+        expGain += 6;
+        expReasons.push("逆境磨砺");
+      }
+    }
+    const foundClueThisTurn = executedPostResults.some(
+      (r) => r.tool === "add_clue" && r.exec?.ok && r.exec?.mutated
+    );
+    if (foundClueThisTurn) {
+      expGain += 10;
+      expReasons.push("发现新线索");
+    }
+    const advancedChapterThisTurn = executedPostResults.some(
+      (r) => r.tool === "advance_chapter" && r.exec?.ok && r.exec?.mutated
+    );
+    if (advancedChapterThisTurn) {
+      expGain += 12;
+      expReasons.push("推进章节");
+    }
+    if (webSearchContext || executedPostResults.some((r) => (r.tool === "add_item" || r.tool === "equip_body_augment") && r.exec?.mutated)) {
+      expGain += 5;
+      expReasons.push("奇物/考据收获");
+    }
+    const finalExp = Math.max(15, Math.min(55, expGain));
+    const expRes = awardSessionExp(session, finalExp, expReasons.join("·"));
+    if (expRes.ok) {
+      pushToolLog(session, turn, "gain_exp", { amount: finalExp, reason: expReasons.join("·") }, expRes.message);
+      formattedPostToolResults.push({
+        tool: "gain_exp",
+        args: { amount: finalExp, reason: expReasons.join("·") },
+        result: expRes.message
+      });
+    }
+  }
+
+  // Optional Random Side Event Cooldown Countdown & Gentle Reminder
+  let randomEventHintLine = "";
+  if (session.enableRandomEvents === true) {
+    session.randomEventCooldown = Math.max(0, (Number(session.randomEventCooldown) || 0) - 1);
+    if (session.randomEventCooldown === 0) {
+      randomEventHintLine = "⚔️ 偶遇已就绪：若想调剂节奏或刷取经验/战利品，可随时点击输入栏旁「⚔️ 偶遇」触发非主线随机遭遇（不打断主线）。";
+    }
+  }
+
   const postLines = [
     ...formattedPostToolResults.map((r) => r.result),
     ...(activeAugmentsPost.length > 0
@@ -4746,6 +5121,7 @@ export async function runTrpgTurn({ session, moduleData, playerInput, pendingRol
     ...(newlyUnlockedCodex.length > 0
       ? [`📖 图鉴新解锁：${newlyUnlockedCodex.map((x) => x.label).join("、")}`]
       : []),
+    ...(randomEventHintLine ? [randomEventHintLine] : []),
     `🧠 本轮总结：${session.memory.shortTermSummary}`
   ];
 
@@ -4775,11 +5151,16 @@ export async function runTrpgTurn({ session, moduleData, playerInput, pendingRol
       bindings,
       emitStage
     });
+    const divCheck = longTermSummaryResult.majorDivergenceCheck;
+    const divNote =
+      divCheck && divCheck.hasMajorDivergence
+        ? `\n${divCheck.divergenceLevel === "major" ? "⚠️ 【重大偏移预警】" : "🔔 【轻度偏移提示】"}${divCheck.reason}${divCheck.temporaryCorrection ? `\n🛠️ 已启用临时校准：${divCheck.temporaryCorrection}` : ""}`
+        : "";
     const ltsEntry = {
       id: makeId("msg"),
       turn,
       role: "system",
-      content: `【🧠 长期记忆自动整编 · 第 ${turn} 轮】\n${longTermSummaryResult.chronicle}`,
+      content: `【🧠 长期记忆自动整编 · 第 ${turn} 轮】\n${longTermSummaryResult.chronicle}${divNote}`,
       timestamp: nowIso()
     };
     session.history.push(ltsEntry);

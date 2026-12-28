@@ -22,6 +22,8 @@ const VALID_RULE_SYSTEMS = ['TOWERSIM', 'COC7', 'DND5E', 'FREE', 'INFINITE'];
 const VALID_RESOLUTION_STYLES = ['2d6_tiered', 'd100_skill', 'narrative_tags'];
 const VALID_SOURCE_TYPES = ['builtin', 'custom', 'novel_forge'];
 const VALID_DIFFICULTIES = ['regular', 'hard', 'extreme', 'auto'];
+const VALID_OPENING_SOURCES = ['adapted_from_text', 'synthesized'];
+const VALID_OBSERVABILITY = ['visible', 'hidden', 'rumor_only'];
 
 const BODY_PART_ORDER = ['head', 'torso', 'leftArm', 'rightArm', 'leftLeg', 'rightLeg'];
 
@@ -408,6 +410,98 @@ function normalizeDifficulty(raw) {
   if (s.includes('extreme') || s.includes('极难') || s.includes('极限')) return 'extreme';
   if (s.includes('hard') || s.includes('困难') || s.includes('高')) return 'hard';
   return 'regular';
+}
+
+function normalizeOpeningSource(raw, fallback = 'synthesized') {
+  const s = cleanStr(raw, '').toLowerCase();
+  if (VALID_OPENING_SOURCES.includes(s)) return s;
+  if (s.includes('adapt') || s.includes('from_text') || s.includes('原文') || s.includes('套用')) {
+    return 'adapted_from_text';
+  }
+  if (s.includes('synth') || s.includes('构思') || s.includes('生成')) {
+    return 'synthesized';
+  }
+  return VALID_OPENING_SOURCES.includes(fallback) ? fallback : 'synthesized';
+}
+
+function normalizeObservability(raw, fallback = 'visible') {
+  const s = cleanStr(raw, '').toLowerCase();
+  if (VALID_OBSERVABILITY.includes(s)) return s;
+  if (s.includes('rumor') || s.includes('传闻') || s.includes('提及')) return 'rumor_only';
+  if (s.includes('hidden') || s.includes('潜伏') || s.includes('暗处') || s.includes('隐藏')) return 'hidden';
+  if (s.includes('visible') || s.includes('可见') || s.includes('在场')) return 'visible';
+  return VALID_OBSERVABILITY.includes(fallback) ? fallback : 'visible';
+}
+
+function parseChineseNumeral(str) {
+  const s = String(str || '').trim();
+  if (/^\d+$/.test(s)) return parseInt(s, 10);
+  const map = { 零: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
+  if (s === '十') return 10;
+  if (s.includes('十')) {
+    const [tens, ones] = s.split('十');
+    return (tens ? (map[tens] ?? 1) : 1) * 10 + (ones ? (map[ones] ?? 0) : 0);
+  }
+  return map[s] ?? NaN;
+}
+
+function parseChapterIndexFromText(text, maxIdx = 0) {
+  const s = String(text || '');
+  const m = s.match(/第\s*([0-9一二三四五六七八九十两]+)\s*[章幕节回卷]/);
+  if (!m) return null;
+  const num = parseChineseNumeral(m[1]);
+  if (!Number.isFinite(num) || num < 1) return null;
+  return Math.max(0, Math.min(maxIdx, num - 1));
+}
+
+function inferNpcTemporalFields(npc, idx, chapters, defaultLocation) {
+  const maxChIdx = Math.max(0, (Array.isArray(chapters) ? chapters.length : 1) - 1);
+  const npcLoc = cleanStr(npc?.initialLocation, defaultLocation);
+
+  let appearanceChapterIndex;
+  const rawChIdx = npc?.appearanceChapterIndex;
+  if (rawChIdx !== undefined && rawChIdx !== null && rawChIdx !== '' && Number.isFinite(Number(rawChIdx))) {
+    appearanceChapterIndex = Math.max(0, Math.min(maxChIdx, Math.round(Number(rawChIdx))));
+  } else {
+    const parsedFromLabel = parseChapterIndexFromText(npc?.firstAppearance, maxChIdx);
+    if (parsedFromLabel !== null) {
+      appearanceChapterIndex = parsedFromLabel;
+    } else if (Array.isArray(chapters) && chapters.length > 0) {
+      const matchedIdx = chapters.findIndex(
+        (ch) => ch?.location && (ch.location === npcLoc || npcLoc.includes(ch.location) || ch.location.includes(npcLoc))
+      );
+      appearanceChapterIndex = matchedIdx >= 0 ? matchedIdx : 0;
+    } else {
+      appearanceChapterIndex = 0;
+    }
+  }
+
+  const chObj = Array.isArray(chapters) ? chapters[appearanceChapterIndex] : null;
+  const fallbackLoc = npcLoc || chObj?.location || defaultLocation;
+  const firstAppearance = cleanStr(
+    npc?.firstAppearance,
+    `第${appearanceChapterIndex + 1}章·${fallbackLoc}`
+  );
+
+  const observability = normalizeObservability(npc?.observability, 'visible');
+
+  return {
+    firstAppearance,
+    appearanceChapterIndex,
+    observability
+  };
+}
+
+function detectHasAdaptableOpening(rawText, mode = 'novel') {
+  if (mode === 'summary') return false;
+  const text = String(rawText || '').trim();
+  if (text.length < 40) return false;
+
+  const outlineMarkers = (text.match(/【(?:故事大纲|背景|设定|人物|梗概)[^】]*】|世界观与背景|核心人物\s*[:：]|三幕推进|设定集|剧情梗概|人物表|百科词条|^\s*[-•*]\s*[\u4e00-\u9fa5A-Za-z]{2,10}[（(]/gm) || []).length;
+  const sceneDialogueCues = (text.match(/[“"「『][^”"」』]{4,}[”"」』]|推开|踏入|站在|倚在|低声|冷笑|目光|空气里|窗外|雨夜|冷雾|脚步声|门后/g) || []).length;
+
+  if (outlineMarkers >= 2 && sceneDialogueCues < 3) return false;
+  return sceneDialogueCues >= 2 || (outlineMarkers === 0 && text.length >= 80);
 }
 
 function buildClassicRuleConfig(ruleSystem) {
@@ -1189,6 +1283,8 @@ export function validateAndNormalizeModule(rawObj) {
       const rpProfile = normalizeRpProfile(npc.rpProfile);
       const behaviorLedger = normalizeBehaviorLedger(npc.behaviorLedger);
       const webVerification = normalizeWebVerification(npc.webVerification);
+      const initialLocation = cleanStr(npc.initialLocation, chapters[idx % chapters.length]?.location || defaultLocation);
+      const temporal = inferNpcTemporalFields({ ...npc, initialLocation }, idx, chapters, defaultLocation);
 
       return {
         id,
@@ -1200,8 +1296,11 @@ export function validateAndNormalizeModule(rawObj) {
         publicInfo,
         secret: cleanStr(npc.secret, '其实隐瞒了一段与事件起因直接相关的过往，不到万不得已不会吐露。'),
         knownFacts,
-        initialLocation: cleanStr(npc.initialLocation, chapters[idx % chapters.length]?.location || defaultLocation),
+        initialLocation,
         affection: clamp(npc.affection, -100, 100, 0),
+        firstAppearance: temporal.firstAppearance,
+        appearanceChapterIndex: temporal.appearanceChapterIndex,
+        observability: temporal.observability,
         ...(rpProfile ? { rpProfile } : {}),
         ...(behaviorLedger ? { behaviorLedger } : {}),
         ...(webVerification ? { webVerification } : {})
@@ -1225,7 +1324,10 @@ export function validateAndNormalizeModule(rawObj) {
           '并不清楚幕后黑手的真实目的'
         ],
         initialLocation: defaultLocation,
-        affection: 5
+        affection: 5,
+        firstAppearance: `第1章·${defaultLocation}`,
+        appearanceChapterIndex: 0,
+        observability: 'visible'
       }
     ];
   }
@@ -1285,6 +1387,7 @@ export function validateAndNormalizeModule(rawObj) {
       src.openingNarration,
       `夜色渐深，你踏入了「${defaultLocation}」。空气中弥漫着微妙的不安气息，一段注定改变众人命运的旅程就此拉开序幕……`
     ),
+    openingSource: normalizeOpeningSource(src.openingSource, 'synthesized'),
     timelineAnchor: cleanStr(src.timelineAnchor, ''),
     sourceType,
     createdAt: cleanStr(src.createdAt, new Date().toISOString()),
@@ -1297,12 +1400,13 @@ export function validateAndNormalizeModule(rawObj) {
 
   if (typeof normalizeModuleV2 === 'function') {
     const normalized = normalizeModuleV2(candidate);
-    // Preserve our carefully sanitized ruleConfig / webKnowledge / playMode / timelineAnchor / bodyParts.augments / NPC rpProfile & behaviorLedger
+    // Preserve our carefully sanitized ruleConfig / webKnowledge / playMode / openingSource / timelineAnchor / bodyParts.augments / NPC temporal & RP fields
     return {
       ...normalized,
       playMode: candidate.playMode,
       ruleSystem: candidate.ruleSystem,
       ruleConfig: candidate.ruleConfig,
+      openingSource: candidate.openingSource,
       timelineAnchor: candidate.timelineAnchor,
       webKnowledge: candidate.webKnowledge,
       playerTemplate: {
@@ -1925,6 +2029,15 @@ function buildRichOfflineModule({
     ? ` 并融合了 ${researchResult.webKnowledge.length} 条联网考据设定转译。`
     : '';
 
+  const hasAdaptableOpening = detectHasAdaptableOpening(rawText, mode);
+  const openingSource = hasAdaptableOpening ? 'adapted_from_text' : 'synthesized';
+  const anchorPrefix = cleanStr(timelineAnchor, '')
+    ? `正值「${cleanStr(timelineAnchor, '')}」之际，`
+    : '';
+  const openingNarration = openingSource === 'adapted_from_text'
+    ? `空气仿佛在这一刻凝滞。你踏入「${loc1}」时，异变的气息扑面而来——“${s0}”。不远处，${npcName1}（${npcRole1}）正神色紧绷地注视着你的到来，周遭的阴影似乎隐藏着不为人知的端倪。你的行动就此开始。`
+    : `${anchorPrefix}你初抵「${loc1}」，眼前景象尚且维持着微妙的平静，唯有空气里残留的一丝违和感暗示着暗流已动。此时此刻，现场只有${npcName1}（${npcRole1}）在留意你的动静——那些仍留在传闻与后续章节里的身影尚未现身。你可以先环顾四周、检查「${item1}」，或上前与${npcName1}试探交谈。`;
+
   const rawModule = {
     id: genId('mod_forge'),
     title,
@@ -1934,7 +2047,8 @@ function buildRichOfflineModule({
     genre: `${arch.genre}（${modeLabel}）`,
     summary: `基于你提供的 ${info.charCount} 字文本（${mode === 'novel' ? '原著切片提炼' : '大纲核心扩写'}）铸造的「${ruleConfig.ruleName}」可游玩模组。故事围绕「${loc1}」至「${loc3}」的连环异变展开，${npcName1}、${npcName2}与${npcName3}各藏秘密。${webSummarySuffix}`,
     worldSetting: `舞台聚焦于危机暗涌的「${loc1}」周边区域。原文本核心情境：“${s0}”。表面秩序之下，各方人物正围绕「${item1}」与「${loc3}」的隐秘展开无声博弈。本模组采用「${ruleConfig.ruleName}」，支持六部位伤势与动态资源追踪。`,
-    openingNarration: `空气仿佛在这一刻凝滞。你踏入「${loc1}」时，异变的气息扑面而来——“${s0}”。不远处，${npcName1}（${npcRole1}）正神色紧绷地注视着你的到来，而「${loc2}」与「${loc3}」深处，某种被刻意掩盖的真相正在悄然苏醒。你的行动就此开始。`,
+    openingNarration,
+    openingSource,
     timelineAnchor: cleanStr(timelineAnchor, ''),
     sourceType: 'novel_forge',
     createdAt: new Date().toISOString(),
@@ -1996,7 +2110,10 @@ function buildRichOfflineModule({
           `对${npcName2}近来的反常举动心存戒备`
         ],
         initialLocation: loc1,
-        affection: 10
+        affection: 10,
+        firstAppearance: `第1章·${loc1}`,
+        appearanceChapterIndex: 0,
+        observability: 'visible'
       },
       {
         id: 'npc_2',
@@ -2013,7 +2130,10 @@ function buildRichOfflineModule({
           `并不确定${npcName3}究竟站在哪一方`
         ],
         initialLocation: loc2,
-        affection: -5
+        affection: -5,
+        firstAppearance: `第2章·${loc2}`,
+        appearanceChapterIndex: 1,
+        observability: 'rumor_only'
       },
       {
         id: 'npc_3',
@@ -2030,7 +2150,10 @@ function buildRichOfflineModule({
           `知道进入「${loc3}」的真实代价`
         ],
         initialLocation: loc1,
-        affection: 0
+        affection: 0,
+        firstAppearance: `第1章·${loc1}暗处`,
+        appearanceChapterIndex: 0,
+        observability: 'hidden'
       }
     ],
     clues
@@ -2104,6 +2227,24 @@ function mergeSynthesizedNpcsWithDraft(synthesizedNpcs, draftNpcs, chapters) {
       .filter((f, i, arr) => f && arr.indexOf(f) === i)
       .slice(0, 10);
 
+    const hasSynthChIdx = sn.appearanceChapterIndex !== undefined && sn.appearanceChapterIndex !== null && Number.isFinite(Number(sn.appearanceChapterIndex));
+    const hasDraftChIdx = matchedDraft?.appearanceChapterIndex !== undefined && matchedDraft?.appearanceChapterIndex !== null && Number.isFinite(Number(matchedDraft.appearanceChapterIndex));
+    const resolvedChIdx = hasSynthChIdx
+      ? Number(sn.appearanceChapterIndex)
+      : (hasDraftChIdx ? Number(matchedDraft.appearanceChapterIndex) : undefined);
+
+    const temporal = inferNpcTemporalFields(
+      {
+        initialLocation: assignedLoc,
+        firstAppearance: cleanStr(sn.firstAppearance, cleanStr(matchedDraft?.firstAppearance, '')),
+        appearanceChapterIndex: resolvedChIdx,
+        observability: sn.observability ?? matchedDraft?.observability
+      },
+      idx,
+      chapters,
+      defaultLoc
+    );
+
     return {
       ...matchedDraft,
       ...sn,
@@ -2118,6 +2259,9 @@ function mergeSynthesizedNpcsWithDraft(synthesizedNpcs, draftNpcs, chapters) {
       knownFacts: mergedKnownFacts.length > 0 ? mergedKnownFacts : (sn.knownFacts || []),
       initialLocation: assignedLoc,
       affection: Number.isFinite(Number(sn.affection)) ? Number(sn.affection) : (matchedDraft?.affection ?? 0),
+      firstAppearance: temporal.firstAppearance,
+      appearanceChapterIndex: temporal.appearanceChapterIndex,
+      observability: temporal.observability,
       ...(sn.rpProfile ? { rpProfile: sn.rpProfile } : {}),
       ...(sn.behaviorLedger ? { behaviorLedger: sn.behaviorLedger } : {})
     };
@@ -2577,8 +2721,15 @@ export async function forgeModuleFromSource({
       '4. 角色模板（playerTemplate）：包含 name、occupation、traits（2~4个特色标签）、attributes（键与 ruleConfig.attributes[].key 一致）、skills、inventory。',
       '5. 若提供了 webKnowledge（联网考据资料），请将其有机融入 worldSetting、ruleConfig.adaptationNotes、线索或 NPC 秘密中。',
       '6. 若提供了 timelineAnchor（剧情时间线锚点），严格将开局设定与 NPC 初始认知锁定在该时间点之前，严禁剧透或提前引入未来结局/黑化/阵亡情节。',
-      '7. 严格只输出一个合法 JSON 对象，禁止输出任何 Markdown 注释或额外解释。',
-      '必须包含字段：title, playMode, ruleSystem, ruleConfig, genre, summary, worldSetting, openingNarration, timelineAnchor, playerTemplate, chapters, npcs, clues。'
+      '7. 【开场文案智能识别与构思（强制）】：先判断上传文案是否包含可直接套用的开场场景：',
+      '   - 若有合适开场场景 → 输出 "openingSource": "adapted_from_text"，贴合原文精修 openingNarration；',
+      '   - 若无合适开场（如纯设定集/梗概/百科/大纲）→ 输出 "openingSource": "synthesized"，结合 timelineAnchor、第1章开局地点与此时【确实在场且可见】的人物合理构思沉浸式 openingNarration，严禁剧透或提前拉入后续章节才登场的人物。',
+      '8. 【NPC 时间段与可观测性标签（强制）】：为 npcs 数组中的每个 NPC 强制生成并准确对照开局章节：',
+      '   - "firstAppearance": 字符串（如 "第1章·遗忘前厅"、"第3章·学院祭典后段"）',
+      '   - "appearanceChapterIndex": 整数（0 起算的首次登场章节索引，务必与 chapters 数组索引一致，开局即登场填 0）',
+      '   - "observability": "visible" | "hidden" | "rumor_only"（开局或常驻可观测状态：visible=直接可见 / hidden=潜伏暗处 / rumor_only=仅传闻提及）',
+      '9. 严格只输出一个合法 JSON 对象，禁止输出任何 Markdown 注释或额外解释。',
+      '必须包含字段：title, playMode, ruleSystem, ruleConfig, genre, summary, worldSetting, openingNarration, openingSource, timelineAnchor, playerTemplate, chapters, npcs, clues。'
     ].join('\n');
 
     const synthRes = await callLLM({
@@ -2593,6 +2744,7 @@ export async function forgeModuleFromSource({
             playMode: normPlayMode,
             ruleSystem: normRule,
             mode: normMode,
+            openingDetectionHint: detectHasAdaptableOpening(cleanedText, normMode) ? 'adapted_from_text' : 'synthesized',
             suggestedRuleConfig: archetype.ruleConfig,
             extractedEntities: mergedEntities,
             archivedCharacters: ledgerStats.names.slice(0, 8),
@@ -2690,6 +2842,10 @@ export async function forgeModuleFromSource({
       npcs: finalNpcs,
       id: genId('mod_forge'),
       title: titleHint ? cleanStr(rawSynthesized.title, titleHint) : rawSynthesized.title,
+      openingSource: normalizeOpeningSource(
+        rawSynthesized.openingSource,
+        detectHasAdaptableOpening(cleanedText, normMode) ? 'adapted_from_text' : 'synthesized'
+      ),
       timelineAnchor: cleanTimelineAnchor || cleanStr(rawSynthesized.timelineAnchor, ''),
       playMode: normPlayMode,
       ruleSystem: normRule,

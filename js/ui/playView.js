@@ -1,5 +1,5 @@
 // js/ui/playView.js
-// 塔模拟 (TowerSim) v1.3 — Level-2 Active Simulation Workspace
+// 塔模拟 (TowerSim) v1.6 — Level-2 Active Simulation Workspace
 // Single-Screen 100vh 2-Column Live Play + Embedded Codex + Console & Ledger
 // Zero external dependencies.
 
@@ -19,7 +19,8 @@ import {
   normalizeInventoryItem,
   getInventoryItemName,
   getMemoryConfig,
-  normalizePersonalHooks
+  normalizePersonalHooks,
+  snapshotGrownPlayerToCharacterCard
 } from "../core/storage.js";
 import {
   createSessionFromModule,
@@ -27,6 +28,7 @@ import {
   runLongTermSummaryNow,
   refreshActionOptions
 } from "../core/trpgEngine.js";
+import { triggerRandomSideEvent } from "../core/randomEvents.js";
 import {
   captureTurnSnapshot,
   rollbackSessionToTurn,
@@ -44,7 +46,8 @@ import {
   executeToolCall,
   createDefaultBodyParts,
   getActiveBodyAugments,
-  computeBodyAugmentBonus
+  computeBodyAugmentBonus,
+  allocateGrowthPoint
 } from "../core/diceAndTools.js";
 import { initCodexView, renderCodexView } from "./codexView.js";
 
@@ -59,6 +62,7 @@ let activeSubTab = "live";
 let isRunningTurn = false;
 let isRunningLongTermSummary = false;
 let isRefreshingOptions = false;
+let isTriggeringRandomEvent = false;
 let activeStageKey = null;
 let completedStages = new Set();
 let skippedStages = new Set();
@@ -169,7 +173,7 @@ function formatSessionBadgeText(sess, mod) {
 }
 
 function formatSessionOptionLabel(sess, mod) {
-  const visionIcon = sess?.visionMode === "omniscient" ? "👁️" : "🌫️";
+  const visionIcon = sess?.visionMode === "omniscient" ? "👁️" : "☁️";
   const turnTag = `T${sess?.turnCount ?? 0}`;
   return `${visionIcon} ${formatSessionBadgeText(sess, mod)} (${turnTag})`;
 }
@@ -2607,6 +2611,40 @@ function renderWebSearchCard(log, compact = false) {
   `;
 }
 
+function extractArchivistExpGain(entry) {
+  if (Number(entry?.expGained) > 0) return Math.round(Number(entry.expGained));
+  if (Array.isArray(entry?.toolCalls)) {
+    let sum = 0;
+    for (const tc of entry.toolCalls) {
+      if (tc?.tool === "gain_exp") {
+        const val = Number(tc.args?.amount ?? tc.args?.delta ?? 0);
+        if (val > 0) sum += val;
+      }
+    }
+    if (sum > 0) return Math.round(sum);
+  }
+  const m = String(entry?.content || "").match(/(?:EXP|经验)\s*\+\s*(\d+)/i);
+  if (m) return Number(m[1]);
+  return 0;
+}
+
+function summarizeSingleLine(text, maxLen = 58) {
+  const cleaned = String(text || "").replace(/\s+/g, " ").trim();
+  if (!cleaned) return "已记录本轮状态与工具结算";
+  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen)}…` : cleaned;
+}
+
+function ensureGrowthState(session) {
+  const g = session?.growth && typeof session.growth === "object" ? session.growth : {};
+  const level = Math.max(1, Math.round(Number(g.level) || 1));
+  const nextLevelExp = Math.max(10, Math.round(Number(g.nextLevelExp) || 100));
+  const exp = Math.max(0, Math.round(Number(g.exp) || 0));
+  const totalExp = Math.max(exp, Math.round(Number(g.totalExp) || exp));
+  const skillPoints = Math.max(0, Math.round(Number(g.skillPoints) || 0));
+  const milestones = Array.isArray(g.milestones) ? g.milestones : [];
+  return { level, exp, nextLevelExp, totalExp, skillPoints, milestones };
+}
+
 function renderStoryEntry(entry) {
   const role = entry.role || "system";
   const turnLabel = typeof entry.turn === "number" ? `第 ${entry.turn} 回合` : "";
@@ -2628,7 +2666,8 @@ function renderStoryEntry(entry) {
   }
 
   let toolCallsHtml = "";
-  if (Array.isArray(entry.toolCalls) && entry.toolCalls.length > 0) {
+  const toolCount = Array.isArray(entry.toolCalls) ? entry.toolCalls.length : 0;
+  if (toolCount > 0) {
     const items = entry.toolCalls
       .map((tc) => {
         const isWeb = tc.tool === "web_search";
@@ -2698,6 +2737,36 @@ function renderStoryEntry(entry) {
   let explicitWebHtml = "";
   if (entry.webSearch && typeof entry.webSearch === "object") {
     explicitWebHtml = renderWebSearchCard(entry.webSearch, false);
+  }
+
+  // v1.6: Collapsible compact single-line settlement bar for Archivist entries
+  if (role === "archivist") {
+    const turnHeading = typeof entry.turn === "number" ? `第${entry.turn}轮结算` : "结算记录";
+    const previewText = summarizeSingleLine(entry.content, 64);
+    const expGain = extractArchivistExpGain(entry);
+    return `
+      <details class="story-entry role-archivist archivist-collapsible">
+        <summary class="archivist-collapsible-summary">
+          <span class="archivist-sum-left">
+            <span class="archivist-sum-title">⚙️ ${escapeHtml(turnHeading)}</span>
+            <span class="archivist-sum-preview" title="${escapeHtml(entry.content || "")}">${escapeHtml(previewText)}</span>
+          </span>
+          <span class="archivist-sum-right">
+            ${toolCount > 0 ? `<span class="archivist-chip chip-tools">🔧 ${toolCount}</span>` : ""}
+            ${expGain > 0 ? `<span class="archivist-chip chip-exp">EXP +${expGain}</span>` : ""}
+            ${entry.webSearch ? `<span class="archivist-chip chip-web">🌐</span>` : ""}
+            ${timeLabel ? `<span class="archivist-sum-time">${escapeHtml(timeLabel)}</span>` : ""}
+            <span class="archivist-toggle-label">展开</span>
+            <span class="archivist-caret" aria-hidden="true">▾</span>
+          </span>
+        </summary>
+        <div class="archivist-collapsible-body">
+          <div class="entry-content">${escapeHtml(entry.content || "")}</div>
+          ${toolCallsHtml}
+          ${explicitWebHtml}
+        </div>
+      </details>
+    `;
   }
 
   return `
@@ -3062,6 +3131,9 @@ function renderCompactLeftColumn(session, moduleData) {
     </div>
   `;
 
+  const growthEnabled = session.enableCharacterGrowth === true;
+  const growth = growthEnabled ? ensureGrowthState(session) : null;
+
   return `
     <aside class="sim-left-compact">
       <!-- 1. Compact 1-Line Character Header -->
@@ -3070,6 +3142,11 @@ function renderCompactLeftColumn(session, moduleData) {
         <div class="sim-char-info">
           <div class="sim-char-name-row">
             <span class="sim-char-name" title="${escapeHtml(player.name || "无名行者")}">${escapeHtml(player.name || "无名行者")}</span>
+            ${
+              growth
+                ? `<button type="button" class="sim-lv-badge ${growth.skillPoints > 0 ? "has-points" : ""}" id="sim-char-lv-btn" title="Lv.${growth.level} · 经验 ${growth.exp}/${growth.nextLevelExp}${growth.skillPoints > 0 ? ` · ${growth.skillPoints} 点未分配` : ""}（点击前往中枢管理）">Lv.${growth.level}${growth.skillPoints > 0 ? ` +${growth.skillPoints}` : ""}</button>`
+                : ""
+            }
             ${session.playingAsNpcId ? `<span class="badge badge-director" style="padding:1px 6px;font-size:10px;">⭐ 扮演</span>` : ""}
             ${
               hooks.length > 0
@@ -3303,6 +3380,15 @@ function renderLiveSubTab(session, moduleData) {
   const chapters = Array.isArray(moduleData.chapters) ? moduleData.chapters : [];
   const chapIdx = Math.max(0, Math.min(chapters.length - 1, session.currentChapterIndex || 0));
   const currentChapter = chapters[chapIdx] || { title: "序幕", objective: "" };
+  const chapTitle = `第 ${chapIdx + 1} 章 · ${currentChapter.title}`;
+  const rollingSummary = String(session.memory?.shortTermSummary || "").trim();
+  const rollingPreview = rollingSummary
+    ? summarizeSingleLine(rollingSummary, 48)
+    : currentChapter.objective
+      ? summarizeSingleLine(currentChapter.objective, 48)
+      : "尚未产生近期摘要，推演回合后自动滚动更新";
+  const activeCorrection = String(session.memory?.activeTemporaryCorrection || "").trim();
+  const randomEventsEnabled = session.enableRandomEvents === true;
 
   const history = Array.isArray(session.history) ? session.history : [];
   const historyHtml =
@@ -3328,8 +3414,36 @@ function renderLiveSubTab(session, moduleData) {
       <section class="sim-main-col">
         <!-- Compact Pipeline Strip (expands while running) -->
         <div class="sim-pipeline-strip ${isRunningTurn ? "" : "idle"}" id="play-pipeline-bar">
-          ${renderPipelineInner(`第 ${chapIdx + 1} 章 · ${currentChapter.title}`, currentChapter.objective)}
+          ${renderPipelineInner(chapTitle, currentChapter.objective)}
         </div>
+
+        <!-- v1.6 Compact Single-Line Collapsible Chapter & Rolling Summary Strip -->
+        <details class="sim-chapter-strip chapter-strip-collapsible">
+          <summary class="chapter-strip-summary">
+            <span class="chapter-strip-left">
+              <span class="chapter-strip-title">📖 ${escapeHtml(chapTitle)}</span>
+              <span class="chapter-strip-preview">${escapeHtml(rollingPreview)}</span>
+              ${activeCorrection ? `<span class="divergence-badge level-warn" style="font-size:9.8px;padding:0 5px;">⚠️ 校准生效中</span>` : ""}
+            </span>
+            <span class="chapter-strip-right">
+              <span class="chapter-strip-toggle-label">展开</span>
+              <span class="archivist-caret" aria-hidden="true">▾</span>
+            </span>
+          </summary>
+          <div class="chapter-strip-body">
+            ${
+              currentChapter.objective
+                ? `<div class="chapter-strip-row"><strong>🎯 当前目标：</strong>${escapeHtml(currentChapter.objective)}</div>`
+                : ""
+            }
+            <div class="chapter-strip-row"><strong>📝 近期摘要：</strong>${escapeHtml(rollingSummary || "模拟刚刚开始，推进回合后将自动沉淀近期摘要。")}</div>
+            ${
+              activeCorrection
+                ? `<div class="chapter-strip-row is-correction"><strong>⚠️ 临时校准：</strong>${escapeHtml(activeCorrection)}</div>`
+                : ""
+            }
+          </div>
+        </details>
 
         <!-- Spacious Multi-Engine Story Stream -->
         <div class="story-stream" id="play-story-stream">
@@ -3370,6 +3484,19 @@ function renderLiveSubTab(session, moduleData) {
               >
                 🌐 考据
               </button>
+              ${
+                randomEventsEnabled
+                  ? `<button
+                      type="button"
+                      id="play-random-event-btn"
+                      class="btn sim-composer-btn random-event-btn"
+                      title="立即触发一次非主线偶遇 / 遭遇战 / 搜刮 / 奇遇"
+                      ${isRunningTurn || isTriggeringRandomEvent ? "disabled" : ""}
+                    >
+                      ${isTriggeringRandomEvent ? "⏳ 偶遇中" : "⚔️ 偶遇"}
+                    </button>`
+                  : ""
+              }
               <button
                 type="button"
                 id="play-send-btn"
@@ -3614,11 +3741,11 @@ function renderConsoleSubTab(session, moduleData) {
       : `<div class="muted-text" style="font-size:12px;padding:6px 0;">暂无每轮总结记录（推演回合后自动写入）</div>`;
 
   const webLogsHtml =
-    webSearchLogs.length > 0
-      ? `<div class="web-logs-list">${webSearchLogs.slice(0, 10).map((log) => renderWebSearchCard(log, true)).join("")}</div>`
-      : moduleWebKnowledge.length > 0
-        ? `<div class="web-logs-list">${moduleWebKnowledge
-            .slice(0, 6)
+    webSearchLogs.length > 0 || moduleWebKnowledge.length > 0
+      ? `<div class="web-logs-list">
+          ${webSearchLogs.slice(0, 10).map((log) => renderWebSearchCard(log, true)).join("")}
+          ${moduleWebKnowledge
+            .slice(0, 8)
             .map((wk) =>
               renderWebSearchCard(
                 {
@@ -3630,8 +3757,206 @@ function renderConsoleSubTab(session, moduleData) {
                 true
               )
             )
-            .join("")}</div>`
-        : `<div class="empty-state" style="padding:14px;">尚无联网规则转译记录</div>`;
+            .join("")}
+        </div>`
+      : `<div class="empty-state" style="padding:14px;">尚无联网规则转译记录</div>`;
+
+  const totalWebLogsCount = webSearchLogs.length + moduleWebKnowledge.length;
+
+  // v1.6 Growth & Random Events state
+  const growthEnabled = session.enableCharacterGrowth === true;
+  const randomEventsEnabled = session.enableRandomEvents === true;
+  const randomEventFrequency = ["low", "medium", "high"].includes(session.randomEventFrequency)
+    ? session.randomEventFrequency
+    : "medium";
+  const growth = ensureGrowthState(session);
+  const growthExpPct = clampPercent(growth.exp, growth.nextLevelExp);
+  const ruleConfig = resolveRuleConfig(moduleData);
+  const playerAttrs = session.player?.attributes || {};
+  const configAttrs =
+    Array.isArray(ruleConfig.attributes) && ruleConfig.attributes.length > 0
+      ? ruleConfig.attributes
+      : Object.keys(playerAttrs).map((k) => ({ key: k, label: k, defaultValue: playerAttrs[k] ?? 5 }));
+
+  const growthAttrRowsHtml = configAttrs
+    .map((a) => {
+      const val = Number.isFinite(Number(playerAttrs[a.key]))
+        ? Number(playerAttrs[a.key])
+        : Number(a.defaultValue ?? 5);
+      return `
+        <div class="growth-attr-alloc-row">
+          <span class="growth-attr-label">${escapeHtml(a.label || a.key)}</span>
+          <span class="growth-attr-val mono">${escapeHtml(val)}</span>
+          <button
+            type="button"
+            class="growth-plus-btn"
+            data-alloc-attr="${escapeHtml(a.key)}"
+            title="消耗 1 点成长点提升「${escapeHtml(a.label || a.key)}」"
+            ${growth.skillPoints <= 0 ? "disabled" : ""}
+          >+1</button>
+        </div>
+      `;
+    })
+    .join("");
+
+  const milestonesHtml =
+    growth.milestones.length > 0
+      ? `<div class="growth-milestones-list">
+          ${[...growth.milestones]
+            .reverse()
+            .slice(0, 8)
+            .map(
+              (m) => `
+              <div class="growth-milestone-item">
+                <span class="badge badge-archivist" style="font-size:10px;padding:0 5px;">T${escapeHtml(m?.turn ?? "-")}</span>
+                <span>${escapeHtml(m?.text || "")}</span>
+              </div>
+            `
+            )
+            .join("")}
+        </div>`
+      : `<div class="muted-text" style="font-size:11.5px;">暂无成长里程碑，推演关键节点、检定突破或触发偶遇时自动积累经验。</div>`;
+
+  const growthAndEventsCardHtml = `
+    <div class="panel growth-panel-card">
+      <div class="panel-header">
+        <h3 class="panel-title" style="color:#86efac;">🌱 人物卡成长与随机事件池</h3>
+        <span class="badge ${growthEnabled ? "badge-success" : ""}">
+          ${growthEnabled ? `Lv.${growth.level}${growth.skillPoints > 0 ? ` · 待加 ${growth.skillPoints}` : ""}` : "可选功能"}
+        </span>
+      </div>
+      <div class="panel-body">
+        <div class="growth-toggle-grid">
+          <label class="growth-switch-row">
+            <input type="checkbox" id="console-toggle-growth" ${growthEnabled ? "checked" : ""} />
+            <span>
+              <strong>启用人物卡成长</strong>
+              <small class="muted-text">积累经验升级、自由加点并支持另存成长后人物卡</small>
+            </span>
+          </label>
+
+          <label class="growth-switch-row">
+            <input type="checkbox" id="console-toggle-random-events" ${randomEventsEnabled ? "checked" : ""} />
+            <span>
+              <strong>启用非主线随机事件池</strong>
+              <small class="muted-text">输入栏显示「⚔️ 偶遇」按钮，随时触发支线遭遇/搜刮/奇遇</small>
+            </span>
+          </label>
+        </div>
+
+        <div class="growth-freq-row">
+          <span class="muted-text" style="font-size:11.5px;font-weight:600;">🎲 随机事件频率：</span>
+          <div class="growth-freq-pills" role="group" aria-label="随机事件频率">
+            <button type="button" class="growth-freq-pill ${randomEventFrequency === "low" ? "active" : ""}" data-rand-freq="low">低频</button>
+            <button type="button" class="growth-freq-pill ${randomEventFrequency === "medium" ? "active" : ""}" data-rand-freq="medium">中频</button>
+            <button type="button" class="growth-freq-pill ${randomEventFrequency === "high" ? "active" : ""}" data-rand-freq="high">高频</button>
+          </div>
+        </div>
+
+        ${
+          growthEnabled
+            ? `
+              <div class="growth-status-box">
+                <div class="growth-level-head">
+                  <div class="growth-level-left">
+                    <span class="sim-lv-badge ${growth.skillPoints > 0 ? "has-points" : ""}">Lv.${growth.level}</span>
+                    <span class="mono" style="font-size:12px;color:var(--text-primary);">EXP ${growth.exp} / ${growth.nextLevelExp}</span>
+                  </div>
+                  <div class="growth-level-right">
+                    <span class="muted-text" style="font-size:11px;">累计 ${growth.totalExp}</span>
+                    <span class="badge ${growth.skillPoints > 0 ? "badge-director" : ""}">成长点 ${growth.skillPoints}</span>
+                  </div>
+                </div>
+                <div class="growth-exp-bar" aria-label="经验进度 ${growthExpPct}%">
+                  <div class="growth-exp-fill" style="width:${growthExpPct}%;"></div>
+                </div>
+                <div class="sub-section-title" style="margin:6px 0 4px;"><span>⚡ 属性成长点分配</span></div>
+                <div class="growth-attr-alloc-grid">
+                  ${growthAttrRowsHtml}
+                </div>
+                <div class="sub-section-title" style="margin:8px 0 4px;"><span>🏅 成长里程碑</span></div>
+                ${milestonesHtml}
+                <div class="growth-actions-row">
+                  <button type="button" class="btn btn-sm btn-teal" id="play-snapshot-grown-card-btn">🪪 另存成长后人物卡</button>
+                </div>
+              </div>
+            `
+            : `<div class="muted-text" style="font-size:11.5px;margin-top:8px;">开启「启用人物卡成长」后可查看等级、经验进度条、分配成长点并将成长后角色另存为新人物卡（不会覆盖原卡）。</div>`
+        }
+      </div>
+    </div>
+  `;
+
+  // v1.6 Major Divergence Assessment & Temporary Calibration Card
+  const divergenceAlerts = Array.isArray(memory.divergenceAlerts) ? memory.divergenceAlerts : [];
+  const activeAlerts = divergenceAlerts.filter((a) => a && !a.resolved);
+  const latestAlert = activeAlerts.length > 0 ? activeAlerts[activeAlerts.length - 1] : null;
+  const activeTempCorrection = String(memory.activeTemporaryCorrection || "").trim();
+  const hasDivergenceAttention = Boolean(latestAlert || activeTempCorrection);
+  const divergenceLevelRaw = String(latestAlert?.level || (activeTempCorrection ? "medium" : "none")).toLowerCase();
+  const divergenceBadgeMeta =
+    divergenceLevelRaw === "high" || divergenceLevelRaw === "critical" || divergenceLevelRaw === "severe"
+      ? { label: "重大偏移", cls: "level-high" }
+      : divergenceLevelRaw === "medium" || divergenceLevelRaw === "moderate" || divergenceLevelRaw === "warn"
+        ? { label: "中度偏移", cls: "level-warn" }
+        : { label: "偏移提醒", cls: "level-low" };
+
+  const divergenceCardHtml = hasDivergenceAttention
+    ? `
+      <div class="panel divergence-alert-card has-alert">
+        <div class="panel-header">
+          <h3 class="panel-title" style="color:#fde68a;">⚠️ 剧情重大偏移评估 & 临时校准指令</h3>
+          <span class="divergence-badge ${divergenceBadgeMeta.cls}">${divergenceBadgeMeta.label}${latestAlert?.turn !== undefined ? ` · T${escapeHtml(latestAlert.turn)}` : ""}</span>
+        </div>
+        <div class="panel-body">
+          ${
+            latestAlert
+              ? `
+                <div class="divergence-reason-box">
+                  <div><strong>📌 偏移原因：</strong>${escapeHtml(latestAlert.reason || "检测到当前剧情偏离原著核心锚点")}</div>
+                  ${latestAlert.suggestion ? `<div style="margin-top:4px;"><strong>🧭 校准建议：</strong>${escapeHtml(latestAlert.suggestion)}</div>` : ""}
+                </div>
+              `
+              : ""
+          }
+          <label for="play-temp-correction-input" style="font-size:11.5px;margin-top:8px;">临时校准指令（将自动注入后续 Director 推演提示词）：</label>
+          <textarea
+            id="play-temp-correction-input"
+            class="divergence-textarea"
+            rows="3"
+            placeholder="例如：接下来两轮将节奏收束回核心主线线索，并让关键人物自然给出下一步提示…"
+          >${escapeHtml(activeTempCorrection || latestAlert?.suggestion || "")}</textarea>
+          <div class="divergence-actions-row">
+            <button type="button" class="btn btn-sm btn-primary" id="play-save-correction-btn">💾 保存校准</button>
+            <button type="button" class="btn btn-sm btn-danger" id="play-clear-correction-btn">✕ 解除校准</button>
+          </div>
+        </div>
+      </div>
+    `
+    : `
+      <div class="panel divergence-alert-card is-calm">
+        <div class="panel-header">
+          <h3 class="panel-title" style="color:#99f6e4;">⚠️ 剧情重大偏移评估 & 临时校准指令</h3>
+          <span class="divergence-badge level-ok">✓ 暂无重大剧情偏移</span>
+        </div>
+        <div class="panel-body" style="padding:10px 14px;">
+          <details class="divergence-manual-details">
+            <summary class="muted-text" style="font-size:12px;cursor:pointer;">当前叙事轨道稳定 · 如需手动注入临时校准指令可点击展开 ▾</summary>
+            <div style="margin-top:8px;display:flex;flex-direction:column;gap:7px;">
+              <textarea
+                id="play-temp-correction-input"
+                class="divergence-textarea"
+                rows="2"
+                placeholder="手动输入临时导演校准指令（保存后注入后续 Director 提示词）…"
+              ></textarea>
+              <div class="divergence-actions-row">
+                <button type="button" class="btn btn-sm btn-primary" id="play-save-correction-btn">💾 保存校准</button>
+              </div>
+            </div>
+          </details>
+        </div>
+      </div>
+    `;
 
   const toolLedgerHtml =
     toolLogs.length > 0
@@ -3662,7 +3987,7 @@ function renderConsoleSubTab(session, moduleData) {
             <div class="panel-header">
               <h3 class="panel-title">🎛️ 本次模拟参数</h3>
               <span class="badge ${visionMode === "omniscient" ? "badge-director" : "badge-forge"}">
-                ${visionMode === "omniscient" ? "👁️ 全知模式" : "🌫️ 迷雾模式"}
+                ${visionMode === "omniscient" ? "👁️ 全知模式" : "☁️ 迷雾模式"}
               </span>
             </div>
             <div class="panel-body">
@@ -3671,7 +3996,7 @@ function renderConsoleSubTab(session, moduleData) {
                   ${
                     visionMode === "omniscient"
                       ? "👁️ 全知模式：已公开解剖耐久数值、资源数值、图鉴真相与导演幕后设定。"
-                      : "🌫️ 迷雾模式：主界面隐藏精确耐久与资源数值，仅以状态色与定性描述呈现沉浸式探索体验。"
+                      : "☁️ 迷雾模式：主界面隐藏精确耐久与资源数值，仅以状态色与定性描述呈现沉浸式探索体验。"
                   }
                 </div>
 
@@ -3725,6 +4050,8 @@ function renderConsoleSubTab(session, moduleData) {
               </div>
             </div>
           </div>
+
+          ${growthAndEventsCardHtml}
 
           <div class="panel">
             <div class="panel-header">
@@ -3808,8 +4135,10 @@ function renderConsoleSubTab(session, moduleData) {
           ${personalHooksCardHtml}
         </div>
 
-        <!-- Right Column: Long-Term Memory + Turn Summaries + Web Search Logs + Tool Ledger -->
+        <!-- Right Column: Divergence Calibration + Long-Term Memory + Turn Summaries + Web Search Logs + Tool Ledger -->
         <div class="console-col">
+          ${divergenceCardHtml}
+
           <div class="panel">
             <div class="panel-header">
               <h3 class="panel-title" style="color:#ddd6fe;">🧠 长期记忆编年史与每轮总结</h3>
@@ -3869,7 +4198,7 @@ function renderConsoleSubTab(session, moduleData) {
           <div class="panel">
             <div class="panel-header">
               <h3 class="panel-title" style="color:#7dd3fc;">🌐 联网规则转译记录</h3>
-              <span class="badge badge-web">${webSearchLogs.length} 条</span>
+              <span class="badge badge-web">${totalWebLogsCount} 条</span>
             </div>
             <div class="panel-body">
               ${webLogsHtml}
@@ -4359,7 +4688,10 @@ function handleRestartSimulation() {
     canonDeviation: session.canonDeviation,
     timelineAnchor: session.timelineAnchor,
     characterOrigin: session.characterOrigin,
-    playingAsNpcId: session.playingAsNpcId
+    playingAsNpcId: session.playingAsNpcId,
+    enableCharacterGrowth: session.enableCharacterGrowth === true,
+    enableRandomEvents: session.enableRandomEvents === true,
+    randomEventFrequency: session.randomEventFrequency || "medium"
   });
   fresh.id = session.id;
   fresh.displayLabel = formatSessionBadgeText(session, moduleData);
@@ -4486,10 +4818,18 @@ async function handleRunLongTermSummaryNow() {
         : Array.isArray(session.memory?.relationshipTimeline)
           ? session.memory.relationshipTimeline.length
           : 0;
-      appBus?.notify(
-        `🧠 长期记忆总结完成（截至第 ${res.turn ?? session.turnCount ?? 0} 回合 · ${modeTag} · 世界线 ${wlCount} / 关系节点 ${relCount} 已同步）`,
-        "success"
-      );
+      const divCheck = res.majorDivergenceCheck;
+      if (divCheck?.hasMajorDivergence) {
+        appBus?.notify(
+          `⚠️ 检测到剧情偏移（${divCheck.divergenceLevel || "注意"}）：已生成临时校准指令，请在「中枢与账本」审阅`,
+          "warn"
+        );
+      } else {
+        appBus?.notify(
+          `🧠 长期记忆总结完成（截至第 ${res.turn ?? session.turnCount ?? 0} 回合 · ${modeTag} · 世界线 ${wlCount} / 关系节点 ${relCount} 已同步）`,
+          "success"
+        );
+      }
     } else {
       appBus?.notify("长期记忆总结已完成（未返回额外内容）", "info");
     }
@@ -4500,6 +4840,106 @@ async function handleRunLongTermSummaryNow() {
     isRunningLongTermSummary = false;
     renderPlayView();
   }
+}
+
+/* ===== v1.6 Random Side Event / Character Growth / Divergence Handlers ===== */
+async function handleTriggerRandomEvent() {
+  if (isRunningTurn || isTriggeringRandomEvent) return;
+  const { session, moduleData } = resolveActiveContext();
+  if (!session || !moduleData) {
+    appBus?.notify("当前没有可用的模拟存档", "warn");
+    return;
+  }
+
+  isTriggeringRandomEvent = true;
+  renderPlayView();
+
+  try {
+    if (typeof triggerRandomSideEvent !== "function") {
+      throw new Error("引擎尚未提供 triggerRandomSideEvent 接口");
+    }
+    const res = await triggerRandomSideEvent({
+      session,
+      moduleData,
+      onStage: (_stage, detail) => {
+        if (detail) stageDetailText = detail;
+      }
+    });
+    saveSession(session);
+    const modeTag = res?.usedMock ? "离线生成" : "API 推演";
+    const evTitle = res?.eventTitle || "突发偶遇";
+    const evType = res?.eventType ? ` · ${res.eventType}` : "";
+    appBus?.notify(`⚔️ 已触发偶遇：${evTitle}${evType}（${modeTag}）`, "success");
+  } catch (err) {
+    console.error("[PlayView] triggerRandomSideEvent failed:", err);
+    appBus?.notify(`触发随机事件失败：${err?.message || "请检查 API 配置"}`, "error");
+  } finally {
+    isTriggeringRandomEvent = false;
+    renderPlayView();
+    if (activeSubTab === "live") {
+      scrollStreamToBottom();
+    }
+  }
+}
+
+function handleAllocateGrowthPoint(attrKey) {
+  if (!attrKey) return;
+  const { session } = resolveActiveContext();
+  if (!session) return;
+  try {
+    const res = allocateGrowthPoint(session, attrKey);
+    if (res?.ok) {
+      saveSession(session);
+      appBus?.notify(res.message || `已提升属性至 ${res.newValue}（剩余 ${res.remainingPoints} 点）`, "success");
+      renderPlayView();
+    } else {
+      appBus?.notify(res?.message || "当前没有可分配的成长点", "warn");
+    }
+  } catch (err) {
+    appBus?.notify(`分配成长点失败：${err?.message || "未知错误"}`, "error");
+  }
+}
+
+function handleSnapshotGrownCharacter() {
+  const { session } = resolveActiveContext();
+  if (!session) return;
+  try {
+    const saved = snapshotGrownPlayerToCharacterCard(session);
+    const cardName = saved?.name || session.player?.name || "成长后角色";
+    appBus?.notify(`🪪 已另存为新人物卡「${cardName}」（未覆盖原卡），请前往「👤 人物卡」查看`, "success");
+  } catch (err) {
+    appBus?.notify(`另存人物卡失败：${err?.message || "未知错误"}`, "error");
+  }
+}
+
+function handleSaveTemporaryCorrection() {
+  const { session } = resolveActiveContext();
+  if (!session) return;
+  const input = containerEl?.querySelector("#play-temp-correction-input");
+  const text = String(input?.value || "").trim();
+  if (!session.memory || typeof session.memory !== "object") session.memory = {};
+  session.memory.activeTemporaryCorrection = text;
+  saveSession(session);
+  appBus?.notify(
+    text ? "💾 已保存临时校准指令，将在后续 Director 推演中自动注入" : "已清空临时校准指令",
+    text ? "success" : "info"
+  );
+  renderPlayView();
+}
+
+function handleClearTemporaryCorrection() {
+  const { session } = resolveActiveContext();
+  if (!session) return;
+  if (!session.memory || typeof session.memory !== "object") session.memory = {};
+  session.memory.activeTemporaryCorrection = "";
+  if (Array.isArray(session.memory.divergenceAlerts)) {
+    session.memory.divergenceAlerts = session.memory.divergenceAlerts.map((a) =>
+      a ? { ...a, resolved: true } : a
+    );
+  }
+  saveSession(session);
+  appBus?.notify("✕ 已解除临时校准指令并标记偏移提示为已处理", "info");
+  renderPlayView();
 }
 
 function ensureGlobalPopoverDismiss() {
@@ -4600,8 +5040,11 @@ function bindEvents() {
       });
     });
 
-    // Compact hook pill jump to Console Ledger
+    // Compact hook & level badges jump to Console Ledger
     containerEl.querySelector("#sim-char-hooks-btn")?.addEventListener("click", () => {
+      setPlaySubTab("console");
+    });
+    containerEl.querySelector("#sim-char-lv-btn")?.addEventListener("click", () => {
       setPlaySubTab("console");
     });
 
@@ -4836,8 +5279,9 @@ function bindEvents() {
       renderPlayView();
     });
 
-    // Web Search Prefix Helper
+    // Web Search Prefix Helper & Random Side Event Button
     containerEl.querySelector("#play-web-search-helper-btn")?.addEventListener("click", handleWebSearchPrefixHelper);
+    containerEl.querySelector("#play-random-event-btn")?.addEventListener("click", handleTriggerRandomEvent);
 
     // Composer Textarea & Submit
     const textarea = containerEl.querySelector("#play-action-input");
@@ -4859,6 +5303,54 @@ function bindEvents() {
   // ===== Console Sub-Tab Bindings =====
   if (activeSubTab === "console") {
     containerEl.querySelector("#play-run-longterm-summary-btn")?.addEventListener("click", handleRunLongTermSummaryNow);
+    containerEl.querySelector("#play-save-correction-btn")?.addEventListener("click", handleSaveTemporaryCorrection);
+    containerEl.querySelector("#play-clear-correction-btn")?.addEventListener("click", handleClearTemporaryCorrection);
+
+    containerEl.querySelector("#console-toggle-growth")?.addEventListener("change", (e) => {
+      const { session } = resolveActiveContext();
+      if (!session) return;
+      session.enableCharacterGrowth = Boolean(e.target.checked);
+      saveSession(session);
+      appBus?.notify(
+        session.enableCharacterGrowth ? "🌱 已开启本局人物卡成长系统" : "已关闭本局人物卡成长系统（保留已有进度）",
+        "info"
+      );
+      renderPlayView();
+    });
+
+    containerEl.querySelector("#console-toggle-random-events")?.addEventListener("change", (e) => {
+      const { session } = resolveActiveContext();
+      if (!session) return;
+      session.enableRandomEvents = Boolean(e.target.checked);
+      saveSession(session);
+      appBus?.notify(
+        session.enableRandomEvents ? "⚔️ 已开启非主线随机事件池，底部输入栏已显示「偶遇」按钮" : "已关闭非主线随机事件池",
+        "info"
+      );
+      renderPlayView();
+    });
+
+    containerEl.querySelectorAll("[data-rand-freq]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const freq = btn.dataset.randFreq;
+        if (!["low", "medium", "high"].includes(freq)) return;
+        const { session } = resolveActiveContext();
+        if (!session) return;
+        session.randomEventFrequency = freq;
+        saveSession(session);
+        const labelMap = { low: "低频", medium: "中频", high: "高频" };
+        appBus?.notify(`🎲 随机事件频率已调整为：${labelMap[freq]}`, "info");
+        renderPlayView();
+      });
+    });
+
+    containerEl.querySelectorAll("[data-alloc-attr]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        handleAllocateGrowthPoint(btn.dataset.allocAttr);
+      });
+    });
+
+    containerEl.querySelector("#play-snapshot-grown-card-btn")?.addEventListener("click", handleSnapshotGrownCharacter);
     const strictSlider = containerEl.querySelector("#play-strictness-slider");
     const strictValEl = containerEl.querySelector("#play-strictness-val");
     if (strictSlider) {
@@ -5020,7 +5512,7 @@ export function renderPlayView() {
           <span class="sim-title-badge" title="${escapeHtml(simBadgeText)}">${escapeHtml(simBadgeText)}</span>
           ${sessionSwitcherHtml}
           <span class="sim-meta-pill ${isOmniscient ? "vision-omniscient" : "vision-fog"}">
-            ${isOmniscient ? "👁️ 全知" : "🌫️ 迷雾"}
+            ${isOmniscient ? "👁️ 全知" : "☁️ 迷雾"}
           </span>
           <span class="sim-meta-pill loc-pill" title="当前所在：${escapeHtml(currentLoc)}">
             📍 ${escapeHtml(currentLoc)}

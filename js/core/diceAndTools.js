@@ -566,6 +566,14 @@ export const TOOL_DEFINITIONS = [
       entryId: "string (词条ID或名称，如 NPC ID、地点名、线索ID、物品名或 'world_core')",
       label: "string (可选，用于在通知中展示的中文名称)"
     }
+  },
+  {
+    name: "gain_exp",
+    description: "【可选人物卡成长】仅当本局开启 enableCharacterGrowth 时，为角色发放经验值并自动处理升级与成长点",
+    parameters: {
+      amount: "number (正整数经验值，通常 10-80)",
+      reason: "string (获取经验的原因，如 '击败阴影守卫'、'破解机关')"
+    }
   }
 ];
 
@@ -1047,6 +1055,179 @@ function ensureSessionContainers(session) {
       session.codexUnlocked[cat] = [];
     }
   }
+  if (!session.growth || typeof session.growth !== "object") {
+    session.growth = {
+      level: 1,
+      exp: 0,
+      nextLevelExp: 100,
+      skillPoints: 0,
+      totalExp: 0,
+      milestones: []
+    };
+  }
+  if (!Array.isArray(session.growth.milestones)) {
+    session.growth.milestones = [];
+  }
+}
+
+const CLASSIC_PERCENTILE_ATTR_KEYS = new Set(["STR", "DEX", "CON", "SIZ", "APP", "INT", "POW", "EDU", "LUCK"]);
+
+function ensureGrowthShape(session) {
+  if (!session.growth || typeof session.growth !== "object") {
+    session.growth = {
+      level: 1,
+      exp: 0,
+      nextLevelExp: 100,
+      skillPoints: 0,
+      totalExp: 0,
+      milestones: []
+    };
+  }
+  const g = session.growth;
+  g.level = Math.max(1, Math.round(Number(g.level) || 1));
+  g.exp = Math.max(0, Math.round(Number(g.exp) || 0));
+  g.nextLevelExp = Math.max(40, Math.round(Number(g.nextLevelExp) || 100 + (g.level - 1) * 40));
+  g.skillPoints = Math.max(0, Math.round(Number(g.skillPoints) || 0));
+  g.totalExp = Math.max(0, Math.round(Number(g.totalExp) || 0));
+  if (!Array.isArray(g.milestones)) {
+    g.milestones = [];
+  }
+  return g;
+}
+
+export function awardSessionExp(session, amount, reason = "") {
+  if (!session || typeof session !== "object") {
+    return { ok: false, gained: 0, leveledUp: false, message: "无效的会话对象" };
+  }
+  if (session.enableCharacterGrowth !== true) {
+    return { ok: false, gained: 0, leveledUp: false, message: "本局未开启人物卡成长" };
+  }
+  const g = ensureGrowthShape(session);
+  const gained = Math.max(0, Math.round(Number(amount) || 0));
+  if (gained <= 0) {
+    return {
+      ok: false,
+      gained: 0,
+      leveledUp: false,
+      level: g.level,
+      exp: g.exp,
+      nextLevelExp: g.nextLevelExp,
+      skillPoints: g.skillPoints,
+      message: "经验值须为正整数"
+    };
+  }
+
+  g.exp += gained;
+  g.totalExp += gained;
+
+  let leveledUp = false;
+  let levelsGained = 0;
+  const turn = Math.max(0, Math.round(Number(session.turnCount) || 0));
+  const cleanReason = String(reason || "").trim();
+
+  while (g.exp >= g.nextLevelExp) {
+    g.exp -= g.nextLevelExp;
+    g.level += 1;
+    g.skillPoints += 2;
+    g.nextLevelExp = 100 + (g.level - 1) * 40;
+    leveledUp = true;
+    levelsGained += 1;
+    g.milestones.push({
+      turn,
+      text: `升级至 Lv.${g.level}（获 +2 成长点）${cleanReason ? `｜契机：${cleanReason}` : ""}`
+    });
+  }
+
+  if (g.milestones.length > 40) {
+    g.milestones = g.milestones.slice(-40);
+  }
+
+  const reasonNote = cleanReason ? `（${cleanReason}）` : "";
+  const message = leveledUp
+    ? `✨ 获得 ${gained} 经验${reasonNote} → 连升 ${levelsGained} 级至 Lv.${g.level}！（+2×${levelsGained} 成长点，当前剩余 ${g.skillPoints} 点｜下级 ${g.exp}/${g.nextLevelExp}）`
+    : `✨ 获得 ${gained} 经验${reasonNote}（Lv.${g.level} · ${g.exp}/${g.nextLevelExp}）`;
+
+  return {
+    ok: true,
+    gained,
+    leveledUp,
+    level: g.level,
+    exp: g.exp,
+    nextLevelExp: g.nextLevelExp,
+    skillPoints: g.skillPoints,
+    message
+  };
+}
+
+export function allocateGrowthPoint(session, attrKey) {
+  if (!session || typeof session !== "object") {
+    return { ok: false, attrKey: String(attrKey || ""), newValue: 0, remainingPoints: 0, message: "无效的会话对象" };
+  }
+  if (session.enableCharacterGrowth !== true) {
+    return { ok: false, attrKey: String(attrKey || ""), newValue: 0, remainingPoints: 0, message: "本局未开启人物卡成长" };
+  }
+  const g = ensureGrowthShape(session);
+  if (g.skillPoints <= 0) {
+    return { ok: false, attrKey: String(attrKey || ""), newValue: 0, remainingPoints: 0, message: "当前没有可用的属性成长点" };
+  }
+
+  const attrs = session.player?.attributes;
+  if (!attrs || typeof attrs !== "object") {
+    return { ok: false, attrKey: String(attrKey || ""), newValue: 0, remainingPoints: g.skillPoints, message: "角色缺少属性栏数据" };
+  }
+
+  const rawKey = String(attrKey || "").trim();
+  const matchedKey =
+    rawKey in attrs
+      ? rawKey
+      : Object.keys(attrs).find((k) => k.toLowerCase() === rawKey.toLowerCase()) || null;
+
+  if (!matchedKey) {
+    return {
+      ok: false,
+      attrKey: rawKey,
+      newValue: 0,
+      remainingPoints: g.skillPoints,
+      message: `未找到属性：${rawKey || "未知"}`
+    };
+  }
+
+  const currentVal = Number(attrs[matchedKey]);
+  const baseVal = Number.isFinite(currentVal) ? currentVal : 5;
+  const isClassicScale = CLASSIC_PERCENTILE_ATTR_KEYS.has(matchedKey.toUpperCase()) || baseVal > 12;
+  const cap = isClassicScale ? 90 : 10;
+  const step = isClassicScale ? 5 : 1;
+
+  if (baseVal >= cap) {
+    return {
+      ok: false,
+      attrKey: matchedKey,
+      newValue: baseVal,
+      remainingPoints: g.skillPoints,
+      message: `属性【${matchedKey}】已达成长上限（${cap}）`
+    };
+  }
+
+  const newValue = Math.min(cap, Math.round(baseVal + step));
+  attrs[matchedKey] = newValue;
+  g.skillPoints -= 1;
+
+  const turn = Math.max(0, Math.round(Number(session.turnCount) || 0));
+  g.milestones.push({
+    turn,
+    text: `分配 1 点成长点：【${matchedKey}】${baseVal} → ${newValue}`
+  });
+  if (g.milestones.length > 40) {
+    g.milestones = g.milestones.slice(-40);
+  }
+
+  return {
+    ok: true,
+    attrKey: matchedKey,
+    newValue,
+    remainingPoints: g.skillPoints,
+    message: `✨ 属性成长：【${matchedKey}】${baseVal} → ${newValue}（剩余成长点：${g.skillPoints}）`
+  };
 }
 
 export function executeToolCall(session, moduleData, toolName, args = {}) {
@@ -1736,6 +1917,18 @@ export function executeToolCall(session, moduleData, toolName, args = {}) {
         summary: `📖 图鉴解锁：【${label}】`,
         mutated: true,
         detail: { category, entryId, label, newlyUnlocked: true }
+      };
+    }
+
+    case "gain_exp": {
+      const amount = Number(safeArgs.amount ?? safeArgs.exp ?? 0);
+      const reason = String(safeArgs.reason || "").trim();
+      const res = awardSessionExp(session, amount, reason);
+      return {
+        ok: res.ok,
+        summary: res.message,
+        mutated: Boolean(res.ok && res.gained > 0),
+        detail: res
       };
     }
 

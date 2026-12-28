@@ -3,15 +3,70 @@ import { EXTRA_BUILTIN_MODULES } from "../data/presetTemplates.js";
 import { createDefaultBodyParts, evaluateBodyPartState } from "./diceAndTools.js";
 
 const STORAGE_KEY = "ai_trpg_studio_v1";
-const CURRENT_SCHEMA_VERSION = "1.5";
-const SUPPORTED_IMPORT_SCHEMA_VERSIONS = new Set(["1.0", "1.1", "1.2", "1.3", "1.4", "1.5", "2.0", "3.0"]);
+const CURRENT_SCHEMA_VERSION = "1.6";
+const SUPPORTED_IMPORT_SCHEMA_VERSIONS = new Set(["1.0", "1.1", "1.2", "1.3", "1.4", "1.5", "1.6", "2.0", "3.0"]);
 const PERSONAL_HOOK_TYPES = new Set(["支线", "宿敌", "弱点", "执念"]);
+const REASONING_EFFORT_OPTIONS = new Set(["auto", "off", "low", "medium", "high"]);
+const RANDOM_EVENT_FREQUENCIES = new Set(["low", "medium", "high"]);
+const NPC_OBSERVABILITIES = new Set(["visible", "hidden", "rumor_only"]);
+const OPENING_SOURCES = new Set(["adapted_from_text", "synthesized"]);
 const DEFAULT_TIMELINE_ANCHOR = "故事开篇节点（此时间点后的原著剧透与既定结局默认隔离）";
 const BASE_ATTRIBUTE_KEYS = ["physique", "agility", "perception", "will", "social", "craft"];
 const DEFAULT_ITEM_DESC = "随身携带的物品。";
 const DEFAULT_ITEM_EFFECT = "暂无特殊量化效果，可在行动中描述使用方式。";
 const DEFAULT_ITEM_CATEGORY = "杂物";
 const DEFAULT_MEMORY_CONFIG = { longTermSummaryInterval: 5 };
+
+export const PROVIDER_PRESETS = [
+  {
+    id: "deepseek",
+    name: "DeepSeek",
+    baseUrl: "https://api.deepseek.com/v1",
+    hint: "性价比极高，推荐 deepseek-chat / deepseek-reasoner"
+  },
+  {
+    id: "dashscope",
+    name: "阿里云百炼 (DashScope)",
+    baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    hint: "通义千问 OpenAI 兼容端点，支持 qwen-plus / qwen-max / deepseek"
+  },
+  {
+    id: "tokenrhythm",
+    name: "基元律动 TokenRhythm",
+    baseUrl: "https://api.tokenrhythm.com/v1",
+    hint: "基元律动聚合中转站（可按实际后台地址微调）"
+  },
+  {
+    id: "moonshot",
+    name: "Kimi / Moonshot",
+    baseUrl: "https://api.moonshot.cn/v1",
+    hint: "长上下文叙事稳定，支持 moonshot-v1 / kimi-k2 系列"
+  },
+  {
+    id: "zhipu",
+    name: "智谱 GLM",
+    baseUrl: "https://open.bigmodel.cn/api/paas/v4",
+    hint: "智谱开放平台 OpenAI 兼容接口（glm-4 系列）"
+  },
+  {
+    id: "openai",
+    name: "OpenAI",
+    baseUrl: "https://api.openai.com/v1",
+    hint: "官方端点，支持 gpt-4o / o3 / o4-mini 等"
+  },
+  {
+    id: "openrouter",
+    name: "OpenRouter",
+    baseUrl: "https://openrouter.ai/api/v1",
+    hint: "全球多模型统一网关，一键切换 Claude / Gemini / GPT / Llama"
+  },
+  {
+    id: "custom",
+    name: "自定义兼容站",
+    baseUrl: "",
+    hint: "填入任意 OpenAI 兼容 Base URL（如中转站、Ollama、vLLM、OneAPI）"
+  }
+];
 
 export const ITEM_CATALOG_HINTS = {
   // Starter character card: 沈清秋
@@ -248,6 +303,234 @@ function normalizeMemoryConfig(rawCfg) {
   const n = Math.round(Number(src.longTermSummaryInterval));
   const longTermSummaryInterval = Number.isFinite(n) ? Math.max(1, Math.min(30, n)) : DEFAULT_MEMORY_CONFIG.longTermSummaryInterval;
   return { longTermSummaryInterval };
+}
+
+function normalizeReasoningEffort(value) {
+  const key = String(value || "").trim().toLowerCase();
+  return REASONING_EFFORT_OPTIONS.has(key) ? key : "auto";
+}
+
+function normalizeRandomEventFrequency(value) {
+  const key = String(value || "").trim().toLowerCase();
+  return RANDOM_EVENT_FREQUENCIES.has(key) ? key : "medium";
+}
+
+function normalizeNpcObservability(value) {
+  const key = String(value || "").trim().toLowerCase();
+  return NPC_OBSERVABILITIES.has(key) ? key : "visible";
+}
+
+function normalizeOpeningSource(value) {
+  const key = String(value || "").trim().toLowerCase();
+  return OPENING_SOURCES.has(key) ? key : "adapted_from_text";
+}
+
+function normalizeGrowthState(rawGrowth) {
+  const src = rawGrowth && typeof rawGrowth === "object" ? rawGrowth : {};
+  const levelRaw = Math.round(Number(src.level));
+  const level = Number.isFinite(levelRaw) && levelRaw >= 1 ? levelRaw : 1;
+  const expRaw = Math.round(Number(src.exp));
+  const exp = Number.isFinite(expRaw) && expRaw >= 0 ? expRaw : 0;
+  const defaultNext = Math.max(100, 100 + (level - 1) * 50);
+  const nextRaw = Math.round(Number(src.nextLevelExp));
+  const nextLevelExp = Number.isFinite(nextRaw) && nextRaw >= 10 ? nextRaw : defaultNext;
+  const ptsRaw = Math.round(Number(src.skillPoints));
+  const skillPoints = Number.isFinite(ptsRaw) && ptsRaw >= 0 ? ptsRaw : 0;
+  const totalRaw = Math.round(Number(src.totalExp));
+  const totalExp = Number.isFinite(totalRaw) && totalRaw >= 0 ? totalRaw : exp;
+  const milestones = Array.isArray(src.milestones)
+    ? src.milestones
+        .filter((m) => m && typeof m === "object" && String(m.text || "").trim())
+        .map((m) => {
+          const t = Math.round(Number(m.turn));
+          return {
+            turn: Number.isFinite(t) && t >= 0 ? t : 0,
+            text: String(m.text).trim().slice(0, 160)
+          };
+        })
+        .slice(-50)
+    : [];
+  return { level, exp, nextLevelExp, skillPoints, totalExp, milestones };
+}
+
+function normalizeDivergenceAlerts(rawAlerts) {
+  if (!Array.isArray(rawAlerts)) return [];
+  const seen = new Set();
+  const out = [];
+  for (let idx = 0; idx < rawAlerts.length; idx++) {
+    const item = rawAlerts[idx];
+    if (!item || typeof item !== "object") continue;
+    const reason = String(item.reason || "").trim();
+    const suggestion = String(item.suggestion || item.temporaryCorrection || "").trim();
+    if (!reason && !suggestion) continue;
+    const turnRaw = Math.round(Number(item.turn));
+    const turn = Number.isFinite(turnRaw) && turnRaw >= 0 ? turnRaw : 0;
+    let id = String(item.id || "").trim();
+    if (!id || seen.has(id)) {
+      id = `div_${turn}_${fnv1aHex(`${reason}_${idx}`).slice(0, 6)}`;
+    }
+    seen.add(id);
+    const levelRaw = String(item.level || item.divergenceLevel || "medium").trim().toLowerCase();
+    const level = ["low", "medium", "high", "critical", "none"].includes(levelRaw) ? levelRaw : "medium";
+    out.push({
+      id,
+      turn,
+      level,
+      reason: reason.slice(0, 300),
+      suggestion: suggestion.slice(0, 300),
+      resolved: Boolean(item.resolved)
+    });
+  }
+  return out.slice(-30);
+}
+
+function inferPresetKeyFromUrl(baseUrl) {
+  const clean = String(baseUrl || "").trim().toLowerCase();
+  if (!clean) return "custom";
+  if (clean.includes("deepseek.com")) return "deepseek";
+  if (clean.includes("dashscope.aliyuncs.com")) return "dashscope";
+  if (clean.includes("tokenrhythm")) return "tokenrhythm";
+  if (clean.includes("moonshot.cn")) return "moonshot";
+  if (clean.includes("bigmodel.cn")) return "zhipu";
+  if (clean.includes("api.openai.com")) return "openai";
+  if (clean.includes("openrouter.ai")) return "openrouter";
+  return "custom";
+}
+
+function inferProviderNameFromUrl(baseUrl, fallbackName = "") {
+  const presetKey = inferPresetKeyFromUrl(baseUrl);
+  if (presetKey !== "custom") {
+    const preset = PROVIDER_PRESETS.find((p) => p.id === presetKey);
+    if (preset) return preset.name;
+  }
+  const cleanUrl = String(baseUrl || "").trim();
+  if (cleanUrl) {
+    try {
+      const host = new URL(cleanUrl).hostname;
+      if (host) return host;
+    } catch {
+      // Ignore malformed URL
+    }
+  }
+  const fb = String(fallbackName || "").trim();
+  return fb ? `${fb}（厂商）` : "未命名厂商";
+}
+
+function makeProviderDedupKey(baseUrl, apiKey) {
+  const normUrl = String(baseUrl || "").trim().replace(/\/+$/, "").toLowerCase();
+  const normKey = String(apiKey || "").trim();
+  return `${normUrl}||${normKey}`;
+}
+
+export function normalizeProvider(raw) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const baseUrl = String(src.baseUrl || "").trim();
+  const apiKey = String(src.apiKey || "").trim();
+  const presetKey =
+    typeof src.presetKey === "string" && src.presetKey.trim()
+      ? src.presetKey.trim()
+      : inferPresetKeyFromUrl(baseUrl);
+  const id = String(src.id || `prov_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`).trim();
+  const name = String(src.name || "").trim() || inferProviderNameFromUrl(baseUrl);
+  const models = dedupeStrings(Array.isArray(src.models) ? src.models : []);
+  const lastFetchedAt =
+    typeof src.lastFetchedAt === "string" && src.lastFetchedAt.trim() ? src.lastFetchedAt.trim() : null;
+  return {
+    id,
+    name,
+    baseUrl,
+    apiKey,
+    models,
+    lastFetchedAt,
+    presetKey
+  };
+}
+
+function normalizeProfile(raw) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const providerId =
+    typeof src.providerId === "string" && src.providerId.trim() ? src.providerId.trim() : null;
+  return {
+    id: String(src.id || `profile_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`).trim(),
+    providerId,
+    name: String(src.name || "未命名配置").trim() || "未命名配置",
+    baseUrl: String(src.baseUrl || "").trim(),
+    apiKey: String(src.apiKey || "").trim(),
+    model: String(src.model || "").trim(),
+    temperature: Number.isFinite(Number(src.temperature)) ? Number(src.temperature) : 0.7,
+    maxTokens:
+      Number.isFinite(Number(src.maxTokens)) && Number(src.maxTokens) > 0
+        ? Math.round(Number(src.maxTokens))
+        : 1500,
+    reasoningEffort: normalizeReasoningEffort(src.reasoningEffort)
+  };
+}
+
+function migrateProvidersAndProfiles(rawProviders, rawProfiles) {
+  const providers = [];
+  const providerById = new Map();
+  const providerByKey = new Map();
+
+  if (Array.isArray(rawProviders)) {
+    for (const rp of rawProviders) {
+      if (!rp || typeof rp !== "object") continue;
+      const np = normalizeProvider(rp);
+      if (providerById.has(np.id)) continue;
+      providers.push(np);
+      providerById.set(np.id, np);
+      if (np.baseUrl || np.apiKey) {
+        const dk = makeProviderDedupKey(np.baseUrl, np.apiKey);
+        if (!providerByKey.has(dk)) {
+          providerByKey.set(dk, np);
+        }
+      }
+    }
+  }
+
+  const profiles = [];
+  if (Array.isArray(rawProfiles)) {
+    for (const rprof of rawProfiles) {
+      if (!rprof || typeof rprof !== "object") continue;
+      const prof = normalizeProfile(rprof);
+
+      if (prof.providerId && providerById.has(prof.providerId)) {
+        const linked = providerById.get(prof.providerId);
+        if (!prof.baseUrl && linked.baseUrl) prof.baseUrl = linked.baseUrl;
+        if (!prof.apiKey && linked.apiKey) prof.apiKey = linked.apiKey;
+      } else if (prof.baseUrl || prof.apiKey) {
+        const dk = makeProviderDedupKey(prof.baseUrl, prof.apiKey);
+        let matched = providerByKey.get(dk) || null;
+        if (!matched) {
+          matched = normalizeProvider({
+            id: `prov_mig_${fnv1aHex(dk)}`,
+            name: inferProviderNameFromUrl(prof.baseUrl, prof.name),
+            baseUrl: prof.baseUrl,
+            apiKey: prof.apiKey,
+            models: prof.model ? [prof.model] : [],
+            lastFetchedAt: null,
+            presetKey: inferPresetKeyFromUrl(prof.baseUrl)
+          });
+          let suffix = 1;
+          const baseId = matched.id;
+          while (providerById.has(matched.id)) {
+            matched.id = `${baseId}_${suffix++}`;
+          }
+          providers.push(matched);
+          providerById.set(matched.id, matched);
+          providerByKey.set(dk, matched);
+        } else if (prof.model && !matched.models.includes(prof.model)) {
+          matched.models.push(prof.model);
+        }
+        prof.providerId = matched.id;
+      } else {
+        prof.providerId = null;
+      }
+
+      profiles.push(prof);
+    }
+  }
+
+  return { providers, profiles };
 }
 
 function isSupportedImportSchemaVersion(ver) {
@@ -892,6 +1175,7 @@ export function normalizeModuleV2(mod) {
 
   const npcs = Array.isArray(raw.npcs)
     ? raw.npcs.map((n, idx) => {
+        const parsedChapIdx = Math.round(Number(n?.appearanceChapterIndex));
         const baseNpc = {
           id: String(n?.id || `npc_${idx + 1}`),
           name: String(n?.name || `角色${idx + 1}`),
@@ -903,7 +1187,10 @@ export function normalizeModuleV2(mod) {
           secret: String(n?.secret || ""),
           knownFacts: Array.isArray(n?.knownFacts) ? n.knownFacts.map(String).filter(Boolean) : [],
           initialLocation: String(n?.initialLocation || chapters[0]?.location || "起点场景"),
-          affection: Number.isFinite(Number(n?.affection)) ? Number(n.affection) : 0
+          affection: Number.isFinite(Number(n?.affection)) ? Number(n.affection) : 0,
+          firstAppearance: String(n?.firstAppearance || "").trim(),
+          appearanceChapterIndex: Number.isFinite(parsedChapIdx) && parsedChapIdx >= 0 ? parsedChapIdx : 0,
+          observability: normalizeNpcObservability(n?.observability)
         };
         if (n?.rpProfile && typeof n.rpProfile === "object") {
           baseNpc.rpProfile = deepClone(n.rpProfile);
@@ -952,6 +1239,7 @@ export function normalizeModuleV2(mod) {
     summary: String(raw.summary || ""),
     worldSetting: String(raw.worldSetting || ""),
     openingNarration: String(raw.openingNarration || raw.summary || ""),
+    openingSource: normalizeOpeningSource(raw.openingSource),
     timelineAnchor: String(raw.timelineAnchor || "").trim() || DEFAULT_TIMELINE_ANCHOR,
     sourceType: ["builtin", "custom", "novel_forge"].includes(raw.sourceType) ? raw.sourceType : "custom",
     createdAt: String(raw.createdAt || new Date().toISOString()),
@@ -1023,6 +1311,12 @@ function normalizeSessionV2(rawSession, modules) {
     typeof s.timelineAnchor === "string" && s.timelineAnchor.trim()
       ? s.timelineAnchor.trim()
       : mod?.timelineAnchor || DEFAULT_TIMELINE_ANCHOR;
+  s.enableCharacterGrowth = Boolean(s.enableCharacterGrowth);
+  s.growth = normalizeGrowthState(s.growth);
+  s.enableRandomEvents = Boolean(s.enableRandomEvents);
+  s.randomEventFrequency = normalizeRandomEventFrequency(s.randomEventFrequency);
+  const cooldownRaw = Math.round(Number(s.randomEventCooldown));
+  s.randomEventCooldown = Number.isFinite(cooldownRaw) && cooldownRaw >= 0 ? cooldownRaw : 0;
   s.codexUnlocked = normalizeCodexUnlocked(s.codexUnlocked);
 
   if (!Array.isArray(s.discoveredClues)) s.discoveredClues = [];
@@ -1044,6 +1338,8 @@ function normalizeSessionV2(rawSession, modules) {
       longTermFacts: [],
       worldlineEvents: [],
       relationshipTimeline: [],
+      divergenceAlerts: [],
+      activeTemporaryCorrection: "",
       lastLongTermSummaryTurn: 0,
       recentToolLogs: [],
       webSearchLogs: []
@@ -1060,6 +1356,11 @@ function normalizeSessionV2(rawSession, modules) {
   else s.memory.longTermFacts = dedupeStrings(s.memory.longTermFacts);
   s.memory.worldlineEvents = normalizeWorldlineEvents(deepClone(s.memory.worldlineEvents));
   s.memory.relationshipTimeline = normalizeRelationshipTimeline(deepClone(s.memory.relationshipTimeline));
+  s.memory.divergenceAlerts = normalizeDivergenceAlerts(deepClone(s.memory.divergenceAlerts));
+  s.memory.activeTemporaryCorrection =
+    typeof s.memory.activeTemporaryCorrection === "string"
+      ? s.memory.activeTemporaryCorrection.trim()
+      : "";
   const lastLTS = Math.round(Number(s.memory.lastLongTermSummaryTurn));
   s.memory.lastLongTermSummaryTurn = Number.isFinite(lastLTS) && lastLTS >= 0 ? lastLTS : 0;
   if (!Array.isArray(s.memory.recentToolLogs)) s.memory.recentToolLogs = [];
@@ -1080,6 +1381,7 @@ function createDefaultState() {
     seededV2Extra: true,
     seededStarterCards: true,
     migratedStarterHooksV15: true,
+    providers: [],
     profiles: [],
     bindings: {
       director: null,
@@ -1111,7 +1413,7 @@ function normalizeState(raw) {
     return base;
   }
 
-  const profiles = Array.isArray(raw.profiles) ? raw.profiles.filter((p) => p && typeof p === "object") : [];
+  const { providers, profiles } = migrateProvidersAndProfiles(raw.providers, raw.profiles);
   const rawBindings = raw.bindings && typeof raw.bindings === "object" ? raw.bindings : {};
   const bindings = {
     director: typeof rawBindings.director === "string" && rawBindings.director ? rawBindings.director : null,
@@ -1199,6 +1501,7 @@ function normalizeState(raw) {
     seededV2Extra: true,
     seededStarterCards: true,
     migratedStarterHooksV15: true,
+    providers,
     profiles,
     bindings,
     memoryConfig,
@@ -1228,9 +1531,10 @@ export function loadState() {
     const parsed = JSON.parse(rawJson);
     const normalized = normalizeState(parsed);
 
-    // Persist automatic migration to v1.5 once
+    // Persist automatic migration to v1.6 once
     if (
       parsed?.schemaVersion !== CURRENT_SCHEMA_VERSION ||
+      !Array.isArray(parsed?.providers) ||
       !parsed?.seededV2Samples ||
       !parsed?.seededStarterCards ||
       !parsed?.memoryConfig ||
@@ -1363,10 +1667,59 @@ export function importTowerSimPackage(rawText) {
   };
 }
 
+// --- API Providers ---
+
+export function getProviders() {
+  return deepClone(loadState().providers || []);
+}
+
+export function upsertProvider(provider) {
+  if (!provider || typeof provider !== "object") {
+    throw new Error("Invalid provider object");
+  }
+  const state = loadState();
+  if (!Array.isArray(state.providers)) state.providers = [];
+  const clean = normalizeProvider(deepClone(provider));
+
+  const idx = state.providers.findIndex((p) => p.id === clean.id);
+  if (idx >= 0) {
+    state.providers[idx] = clean;
+  } else {
+    state.providers.push(clean);
+  }
+
+  // Keep profiles bound to this provider synchronized with updated credentials
+  if (Array.isArray(state.profiles)) {
+    for (const prof of state.profiles) {
+      if (prof && prof.providerId === clean.id) {
+        prof.baseUrl = clean.baseUrl;
+        prof.apiKey = clean.apiKey;
+      }
+    }
+  }
+
+  saveState(state);
+  return deepClone(clean);
+}
+
+export function deleteProvider(providerId) {
+  const state = loadState();
+  state.providers = (state.providers || []).filter((p) => p.id !== providerId);
+  if (Array.isArray(state.profiles)) {
+    for (const prof of state.profiles) {
+      if (prof && prof.providerId === providerId) {
+        prof.providerId = null;
+      }
+    }
+  }
+  saveState(state);
+  return deepClone(state.providers);
+}
+
 // --- API Profiles ---
 
 export function getProfiles() {
-  return loadState().profiles;
+  return deepClone(loadState().profiles);
 }
 
 export function upsertProfile(profile) {
@@ -1374,15 +1727,20 @@ export function upsertProfile(profile) {
     throw new Error("Invalid profile object");
   }
   const state = loadState();
-  const clean = {
-    id: profile.id || `provider_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-    name: String(profile.name || "未命名配置").trim(),
-    baseUrl: String(profile.baseUrl || "").trim(),
-    apiKey: String(profile.apiKey || "").trim(),
-    model: String(profile.model || "").trim(),
-    temperature: Number.isFinite(Number(profile.temperature)) ? Number(profile.temperature) : 0.7,
-    maxTokens: Number.isFinite(Number(profile.maxTokens)) && Number(profile.maxTokens) > 0 ? Math.round(Number(profile.maxTokens)) : 1500
-  };
+  const clean = normalizeProfile({
+    ...profile,
+    id: profile.id || `profile_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+  });
+
+  if (clean.providerId && Array.isArray(state.providers)) {
+    const linked = state.providers.find((p) => p.id === clean.providerId);
+    if (linked) {
+      if (!clean.baseUrl) clean.baseUrl = linked.baseUrl;
+      if (!clean.apiKey) clean.apiKey = linked.apiKey;
+    } else {
+      clean.providerId = null;
+    }
+  }
 
   const idx = state.profiles.findIndex((p) => p.id === clean.id);
   if (idx >= 0) {
@@ -1391,7 +1749,7 @@ export function upsertProfile(profile) {
     state.profiles.push(clean);
   }
   saveState(state);
-  return clean;
+  return deepClone(clean);
 }
 
 export function deleteProfile(id) {
@@ -1670,4 +2028,86 @@ export function adaptCharacterCardToModule(card, moduleData) {
   const adaptationNote = `已将通用人物卡「${normalizedCard.name}（${normalizedCard.occupation}）」按《${cleanTitle}》的「${ruleConfig.ruleName}」完成适配（${modeNote}）：属性【${mappedPreview.join(" / ")}】，资源【${resPreview || "默认"}】${augNote}${hookNote}。`;
 
   return { player, adaptationNote };
+}
+
+export function snapshotGrownPlayerToCharacterCard(session, customName = "") {
+  if (!session || typeof session !== "object") {
+    throw new Error("Invalid session object");
+  }
+  const player = session.player && typeof session.player === "object" ? deepClone(session.player) : {};
+  const growth = normalizeGrowthState(session.growth);
+  const mod = session.moduleId ? getModuleById(session.moduleId) : null;
+  const ruleConfig = mod?.ruleConfig || null;
+  const isClassic =
+    mod?.playMode === "classic_trpg" ||
+    ruleConfig?.resolutionStyle === "d100_skill" ||
+    Object.values(player.attributes || {}).some((v) => Number(v) > 15);
+
+  const baseAttributes = {};
+  for (const key of BASE_ATTRIBUTE_KEYS) {
+    baseAttributes[key] = 6;
+  }
+  const assignedKeys = new Set();
+  const attrEntries = Object.entries(player.attributes || {});
+  const cfgAttrMap = new Map(
+    (ruleConfig?.attributes || []).map((a) => [String(a.key || "").trim(), a])
+  );
+
+  attrEntries.forEach(([rawKey, rawVal], idx) => {
+    const numVal = Number(rawVal);
+    if (!Number.isFinite(numVal)) return;
+    const cfg = cfgAttrMap.get(rawKey) || { key: rawKey, label: rawKey };
+    const baseKey = mapAttrConfigToBaseKey(cfg, idx);
+    const converted = isClassic
+      ? Math.max(1, Math.min(10, Math.round(1 + ((numVal - 30) / 55) * 9)))
+      : Math.max(1, Math.min(10, Math.round(numVal)));
+    if (!assignedKeys.has(baseKey)) {
+      baseAttributes[baseKey] = converted;
+      assignedKeys.add(baseKey);
+    } else if (converted > baseAttributes[baseKey]) {
+      baseAttributes[baseKey] = converted;
+    }
+  });
+
+  const augments = {};
+  if (player.bodyParts && typeof player.bodyParts === "object") {
+    for (const [partKey, partObj] of Object.entries(player.bodyParts)) {
+      const normalizedAugs = normalizeAugmentsList(partObj?.augments, partKey);
+      if (normalizedAugs.length > 0) {
+        augments[partKey] = normalizedAugs;
+      }
+    }
+  }
+
+  const rawName = String(player.name || "无名旅者").trim() || "无名旅者";
+  const finalName =
+    String(customName || "").trim() ||
+    (growth.level > 1 ? `${rawName} · Lv.${growth.level}` : `${rawName}（成长快照）`);
+
+  const modTitle = stripAngleBrackets(mod?.title || session.moduleTitle || "未知模组");
+  const milestoneTexts = growth.milestones
+    .slice(-8)
+    .map((m) => `T${m.turn} ${m.text}`)
+    .join("；");
+  const turnNum = Number.isFinite(Number(session.turn)) ? Math.round(Number(session.turn)) : 0;
+  const growthSummary = `成长快照来源：《${modTitle}》（第 ${turnNum} 回合，Lv.${growth.level}，累计经验 ${growth.totalExp}${growth.skillPoints > 0 ? `，未分配点数 ${growth.skillPoints}` : ""}）${milestoneTexts ? `。里程碑：${milestoneTexts}` : "。"}`;
+
+  const existingRationale = String(player.designRationale || "").trim();
+  const designRationale = existingRationale ? `${existingRationale}\n${growthSummary}` : growthSummary;
+
+  const newCard = {
+    id: `card_grown_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    name: finalName,
+    occupation: String(player.occupation || "自由探索者").trim() || "自由探索者",
+    background: String(player.background || "").trim(),
+    traits: dedupeStrings(player.traits),
+    baseAttributes,
+    inventory: normalizeInventoryList(player.inventory),
+    augments,
+    personalHooks: normalizePersonalHooks(deepClone(player.personalHooks)),
+    designRationale,
+    createdAt: new Date().toISOString()
+  };
+
+  return upsertCharacterCard(newCard);
 }

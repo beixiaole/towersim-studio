@@ -15,6 +15,10 @@ import {
   verifySingleNpcOnline
 } from '../core/characterExtractor.js';
 import {
+  SUPPORTED_NOVEL_ACCEPT,
+  importNovelFile
+} from '../core/novelImporter.js';
+import {
   getBindings,
   getProfiles,
   upsertModule,
@@ -116,6 +120,8 @@ const state = {
   timelineAnchor: '',
   rawText: '',
   isForging: false,
+  isImporting: false,
+  importedMeta: null,
   verifyingNpcIds: new Set(),
   stages: createDefaultStages(true, 'tower_sim'),
   draftModule: null,
@@ -930,6 +936,76 @@ function injectForgeStyles() {
     .forge-spoiler-details summary::-webkit-details-marker {
       display: none;
     }
+
+    /* v1.6 Multi-format Novel Dropzone & Import Summary Badge */
+    .forge-dropzone {
+      position: relative;
+      border: 1.5px dashed rgba(148, 163, 184, 0.34);
+      border-radius: 11px;
+      padding: 10px;
+      background: rgba(13, 17, 26, 0.45);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      transition: border-color 0.2s, background 0.2s, box-shadow 0.2s;
+    }
+    .forge-dropzone.is-dragover {
+      border-color: #7c5cff;
+      background: rgba(124, 92, 255, 0.12);
+      box-shadow: 0 0 0 2px rgba(124, 92, 255, 0.28);
+    }
+    .forge-format-badge {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 5px;
+      padding: 5px 9px;
+      border-radius: 8px;
+      font-size: 0.72rem;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+      color: #cbd5e1;
+      background: rgba(148, 163, 184, 0.08);
+      border: 1px solid rgba(148, 163, 184, 0.22);
+    }
+    .forge-import-summary {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 6px 10px;
+      border-radius: 8px;
+      font-size: 0.76rem;
+      font-weight: 600;
+      color: #a7f3d0;
+      background: rgba(16, 185, 129, 0.1);
+      border: 1px solid rgba(16, 185, 129, 0.35);
+    }
+    .forge-import-warnings {
+      padding: 5px 9px;
+      border-radius: 7px;
+      font-size: 0.72rem;
+      line-height: 1.45;
+      color: #fde68a;
+      background: rgba(245, 158, 11, 0.1);
+      border: 1px solid rgba(245, 158, 11, 0.32);
+    }
+    .forge-mini-badge.obs-visible {
+      border-color: rgba(16, 185, 129, 0.45);
+      background: rgba(16, 185, 129, 0.12);
+      color: #6ee7b7;
+    }
+    .forge-mini-badge.obs-hidden {
+      border-color: rgba(245, 158, 11, 0.45);
+      background: rgba(245, 158, 11, 0.12);
+      color: #fcd34d;
+    }
+    .forge-mini-badge.obs-rumor_only {
+      border-color: rgba(148, 163, 184, 0.42);
+      background: rgba(148, 163, 184, 0.14);
+      color: #cbd5e1;
+    }
   `;
   document.head.appendChild(style);
 }
@@ -1475,6 +1551,45 @@ function applyVerificationPatchToNpc(npc) {
   return true;
 }
 
+function formatCharCountCompact(count) {
+  const n = Math.max(0, Number(count) || 0);
+  if (n >= 10000) {
+    return `${(n / 10000).toFixed(1)}万字`;
+  }
+  return `${n}字`;
+}
+
+function stripNovelExtension(filename = '') {
+  return String(filename || '').replace(/\.(txt|md|markdown|epub|docx|html|htm|rtf|json|zip)$/i, '');
+}
+
+function getObservabilityBadgeMeta(obs) {
+  switch (obs) {
+    case 'hidden':
+      return { cls: 'obs-hidden', label: '🕵️ 潜伏暗处' };
+    case 'rumor_only':
+      return { cls: 'obs-rumor_only', label: '💬 仅传闻提及' };
+    default:
+      return { cls: 'obs-visible', label: '👁️ 直接可见' };
+  }
+}
+
+function renderImportSummaryHtml() {
+  const meta = state.importedMeta;
+  if (!meta) return '';
+  const summaryText = `已导入 ${meta.format} · ${meta.encoding} · ${formatCharCountCompact(meta.charCount)} · ${meta.chapterCount}章`;
+  const warningsHtml = Array.isArray(meta.warnings) && meta.warnings.length > 0
+    ? `<div class="forge-import-warnings">⚠️ ${meta.warnings.map((w) => escapeHtml(w)).join('<br/>⚠️ ')}</div>`
+    : '';
+  return `
+    <div class="forge-import-summary">
+      <span>✅ ${escapeHtml(summaryText)}</span>
+      <span style="font-size:0.72rem;font-weight:500;opacity:0.86;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(meta.filename)}">${escapeHtml(meta.filename)}</span>
+    </div>
+    ${warningsHtml}
+  `;
+}
+
 function renderPreviewContentHtml() {
   const mod = state.draftModule;
   if (!mod) {
@@ -1533,6 +1648,7 @@ function renderPreviewContentHtml() {
       <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
         <span class="forge-pill-tag">${isTowerSim ? '🗼 类跑团·塔模拟' : '🎲 经典纯跑团'}</span>
         <span class="forge-pill-tag">${escapeHtml(rc.ruleName || mod.ruleSystem)}</span>
+        <span class="forge-pill-tag">${mod.openingSource === 'adapted_from_text' ? '📜 原文开场精修' : '✨ 智能构思开场'}</span>
         ${resPills}
       </div>
       <div class="forge-row-2">
@@ -1784,6 +1900,7 @@ function renderPreviewContentHtml() {
       ${mod.npcs.map((npc, idx) => {
         const ledger = npc.behaviorLedger;
         const wvMeta = npc.webVerification ? getVerificationBadgeMeta(npc.webVerification) : null;
+        const obsMeta = getObservabilityBadgeMeta(npc.observability);
         const spoilerCount = Array.isArray(npc.webVerification?.spoilerWarnings) ? npc.webVerification.spoilerWarnings.filter(Boolean).length : 0;
         const appearances = ledger
           ? (Number.isFinite(Number(ledger.appearances)) ? Number(ledger.appearances) : (ledger.segmentIndices?.length || 0))
@@ -1794,6 +1911,8 @@ function renderPreviewContentHtml() {
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
               <strong>🎭 ${escapeHtml(npc.name)} <span style="font-weight:400;color:var(--text-muted,#94a3b8);">(${escapeHtml(npc.role)})</span></strong>
               <div class="forge-npc-badges">
+                <span class="forge-mini-badge ${obsMeta.cls}">${obsMeta.label}</span>
+                ${npc.firstAppearance ? `<span class="forge-mini-badge">⏳ ${escapeHtml(npc.firstAppearance)}</span>` : ''}
                 ${npc.rpProfile ? '<span class="forge-mini-badge rp">🧬 深度 RP 人设</span>' : ''}
                 ${ledger ? `<span class="forge-mini-badge ledger">📚 跨 ${appearances} 段归档</span>` : ''}
                 ${wvMeta ? `<span class="forge-mini-badge ${wvMeta.cls}">${wvMeta.label}${wvMeta.score !== null ? ` ${wvMeta.score}%` : ''}</span>` : ''}
@@ -1810,6 +1929,24 @@ function renderPreviewContentHtml() {
             <div class="forge-field">
               <label>身份定位</label>
               <input class="forge-input" data-bind-npc="${idx}.role" value="${escapeHtml(npc.role)}" />
+            </div>
+          </div>
+          <div class="forge-row-3">
+            <div class="forge-field">
+              <label>首次登场时间段</label>
+              <input class="forge-input" data-bind-npc="${idx}.firstAppearance" value="${escapeHtml(npc.firstAppearance || '')}" placeholder="如：第1章·遗忘前厅" />
+            </div>
+            <div class="forge-field">
+              <label>首次登场章节索引（0起算）</label>
+              <input type="number" min="0" max="${Math.max(0, (mod.chapters?.length || 1) - 1)}" class="forge-input" data-bind-npc="${idx}.appearanceChapterIndex" value="${escapeHtml(npc.appearanceChapterIndex ?? 0)}" />
+            </div>
+            <div class="forge-field">
+              <label>开局/常驻可观测性</label>
+              <select class="forge-select" data-bind-npc="${idx}.observability">
+                <option value="visible" ${(npc.observability || 'visible') === 'visible' ? 'selected' : ''}>visible（直接可见）</option>
+                <option value="hidden" ${npc.observability === 'hidden' ? 'selected' : ''}>hidden（潜伏暗处）</option>
+                <option value="rumor_only" ${npc.observability === 'rumor_only' ? 'selected' : ''}>rumor_only（仅传闻提及）</option>
+              </select>
             </div>
           </div>
           <div class="forge-row-2">
@@ -2044,28 +2181,33 @@ export function renderForgeView() {
             `}
           </div>
 
-          <div>
-            <div class="forge-section-label">
-              <span>原著 / 故事源文本</span>
+          <div class="forge-dropzone" id="forge-dropzone">
+            <div class="forge-section-label" style="margin-bottom:0;">
+              <span>原著 / 故事源文本（支持直接拖入文件）</span>
               <span id="forge-text-stats" style="font-weight:500;">${len} 字 · 预计 ${estChunks} 切片</span>
             </div>
-            <div class="forge-quick-bar" style="margin-bottom:8px;">
-              <label class="forge-btn forge-btn-sm" style="margin:0;">
-                📂 导入 .txt / .md
-                <input type="file" id="forge-file-input" accept=".txt,.md,text/plain,text/markdown" style="display:none;" />
+            <div class="forge-quick-bar">
+              <label class="forge-btn forge-btn-sm" style="margin:0;${state.isImporting ? 'opacity:0.6;pointer-events:none;' : ''}">
+                ${state.isImporting ? '⏳ 正在解析...' : '📂 导入小说 / 文档'}
+                <input type="file" id="forge-file-input" accept="${escapeHtml(SUPPORTED_NOVEL_ACCEPT)}" style="display:none;" ${state.isImporting ? 'disabled' : ''} />
               </label>
               <button type="button" class="forge-btn forge-btn-sm" data-action="fill-xianxia">⚔️ 示例·修真原著</button>
               <button type="button" class="forge-btn forge-btn-sm" data-action="fill-cyber">🌃 示例·赛博大纲</button>
               <button type="button" class="forge-btn forge-btn-sm" data-action="fill-mystery">🕯️ 示例·诡秘悬疑</button>
               ${state.rawText ? `<button type="button" class="forge-btn forge-btn-sm forge-btn-danger" data-action="clear-text">清空</button>` : ''}
             </div>
+            <div class="forge-format-badge">
+              <span>支持格式：</span>
+              <strong>TXT (UTF-8/GBK防乱码) · EPUB · DOCX · MD · HTML · RTF · ZIP · JSON</strong>
+            </div>
+            ${renderImportSummaryHtml()}
             <textarea
               class="forge-textarea"
               id="forge-source-textarea"
               rows="11"
               placeholder="${state.mode === 'novel'
-                ? '在此粘贴小说章节、短篇原著或剧本文本（支持修真/赛博/诡秘/奇幻/武侠/现代等任意题材，长文自动切片）...'
-                : '在此粘贴故事大纲、IP 简称或部分设定摘要，塔模拟将自动适配规则并可选联网考据补全细节...'}"
+                ? '在此粘贴或拖入小说文件（TXT/EPUB/DOCX/MD/HTML/RTF/ZIP/JSON，自动识别 UTF-8/GBK 防中文乱码，长文自动切片）...'
+                : '在此粘贴或拖入故事大纲、IP 简称或部分设定摘要，塔模拟将自动适配规则并可选联网考据补全细节...'}"
             >${escapeHtml(state.rawText)}</textarea>
           </div>
 
@@ -2179,6 +2321,46 @@ async function handleStartForge() {
   }
 }
 
+async function handleImportNovelFile(file) {
+  if (!file || state.isImporting) return;
+  state.isImporting = true;
+  renderForgeView();
+
+  try {
+    const result = await importNovelFile(file);
+    if (!result || !result.ok) {
+      _bus?.notify?.(result?.error || `导入文件「${file.name}」失败，请确认格式或启动本地服务。`, 'error');
+      return;
+    }
+
+    state.rawText = result.text;
+    state.importedMeta = {
+      filename: result.filename || file.name,
+      format: result.format || 'TXT',
+      encoding: result.encoding || 'UTF-8',
+      charCount: result.charCount ?? result.text.trim().length,
+      chapterCount: result.chapterCount ?? 1,
+      warnings: Array.isArray(result.warnings) ? result.warnings : []
+    };
+    if (!state.titleHint) {
+      state.titleHint = stripNovelExtension(result.filename || file.name);
+    }
+
+    const summaryBrief = `已导入 ${state.importedMeta.format} · ${state.importedMeta.encoding} · ${formatCharCountCompact(state.importedMeta.charCount)} · ${state.importedMeta.chapterCount}章`;
+    _bus?.notify?.(
+      state.importedMeta.warnings.length > 0
+        ? `${summaryBrief}（含 ${state.importedMeta.warnings.length} 条提示）`
+        : summaryBrief,
+      state.importedMeta.warnings.length > 0 ? 'warn' : 'success'
+    );
+  } catch (err) {
+    _bus?.notify?.(`读取文件失败：${err?.message || err}`, 'error');
+  } finally {
+    state.isImporting = false;
+    renderForgeView();
+  }
+}
+
 function bindForgeEvents() {
   if (!_container) return;
 
@@ -2261,26 +2443,43 @@ function bindForgeEvents() {
     });
   }
 
-  // File uploader
+  // File uploader (multi-format via novelImporter)
   const fileInput = _container.querySelector('#forge-file-input');
   if (fileInput) {
     fileInput.addEventListener('change', (e) => {
       const file = e.target.files?.[0];
+      e.target.value = '';
       if (!file) return;
-      const reader = new FileReader();
-      reader.onload = () => {
-        const content = String(reader.result || '');
-        state.rawText = content;
-        if (!state.titleHint) {
-          state.titleHint = file.name.replace(/\.(txt|md)$/i, '');
-        }
-        _bus?.notify?.(`已载入文件「${file.name}」（${content.length} 字）`, 'success');
-        renderForgeView();
-      };
-      reader.onerror = () => {
-        _bus?.notify?.('读取本地文件失败，请确认文件编码为 UTF-8。', 'error');
-      };
-      reader.readAsText(file, 'utf-8');
+      handleImportNovelFile(file);
+    });
+  }
+
+  // Drag-and-drop uploader (multi-format via novelImporter)
+  const dropzone = _container.querySelector('#forge-dropzone');
+  if (dropzone) {
+    const activateDrag = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!dropzone.classList.contains('is-dragover')) {
+        dropzone.classList.add('is-dragover');
+      }
+    };
+    const deactivateDrag = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.currentTarget && e.relatedTarget && e.currentTarget.contains(e.relatedTarget)) return;
+      dropzone.classList.remove('is-dragover');
+    };
+    dropzone.addEventListener('dragenter', activateDrag);
+    dropzone.addEventListener('dragover', activateDrag);
+    dropzone.addEventListener('dragleave', deactivateDrag);
+    dropzone.addEventListener('drop', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      dropzone.classList.remove('is-dragover');
+      const file = e.dataTransfer?.files?.[0];
+      if (!file) return;
+      handleImportNovelFile(file);
     });
   }
 
@@ -2317,6 +2516,7 @@ function bindForgeEvents() {
         state.titleHint = '青云剑冢：残灵异变';
         state.searchKeywords = '修真 筑基 心魔';
         state.rawText = EXAMPLE_XIANXIA_TEXT;
+        state.importedMeta = null;
         state.stages = createDefaultStages(state.enableWebSearch, state.playMode);
         _bus?.notify?.('已填入修真原著示例（将自动适配灵根/神识/灵力/心魔规则）', 'info');
         renderForgeView();
@@ -2326,6 +2526,7 @@ function bindForgeEvents() {
         state.titleHint = '霓虹零号协议';
         state.searchKeywords = '赛博朋克 赛博精神病 黑冰';
         state.rawText = EXAMPLE_CYBER_SUMMARY;
+        state.importedMeta = null;
         state.stages = createDefaultStages(state.enableWebSearch, state.playMode);
         _bus?.notify?.('已填入赛博大纲示例（将自动适配义体/黑客/神经负荷/信用规则）', 'info');
         renderForgeView();
@@ -2334,6 +2535,7 @@ function bindForgeEvents() {
         state.titleHint = '鸦羽庄园的灰烬手稿';
         state.searchKeywords = '';
         state.rawText = EXAMPLE_MYSTERY_TEXT;
+        state.importedMeta = null;
         _bus?.notify?.('已填入诡秘悬疑原著示例（支持塔模拟或经典 COC7）', 'info');
         renderForgeView();
       } else if (action === 'clear-text') {
@@ -2341,6 +2543,7 @@ function bindForgeEvents() {
         state.titleHint = '';
         state.timelineAnchor = '';
         state.searchKeywords = '';
+        state.importedMeta = null;
         renderForgeView();
       } else if (action === 'reset-universal-base' && mod) {
         mod.playMode = 'tower_sim';
@@ -2401,6 +2604,7 @@ function bindForgeEvents() {
         renderForgeView();
       } else if (action === 'add-npc' && mod) {
         const nextNum = mod.npcs.length + 1;
+        const defaultLoc = mod.chapters[0]?.location || '起始地点';
         mod.npcs.push({
           id: `npc_${Date.now().toString(36).slice(-4)}`,
           name: `新人物 ${nextNum}`,
@@ -2411,8 +2615,11 @@ function bindForgeEvents() {
           publicInfo: '公开背景信息。',
           secret: '仅该 NPC 与塔灵/守密人知晓的隐藏秘密。',
           knownFacts: ['了解现场的初步传闻'],
-          initialLocation: mod.chapters[0]?.location || '起始地点',
-          affection: 0
+          initialLocation: defaultLoc,
+          affection: 0,
+          firstAppearance: `第1章·${defaultLoc}`,
+          appearanceChapterIndex: 0,
+          observability: 'visible'
         });
         renderForgeView();
       } else if (action === 'del-npc' && mod && mod.npcs.length > 1) {
@@ -2591,7 +2798,8 @@ function bindForgeEvents() {
     });
 
     _container.querySelectorAll('[data-bind-npc]').forEach((el) => {
-      el.addEventListener('input', () => {
+      const evt = el.tagName === 'SELECT' ? 'change' : 'input';
+      el.addEventListener(evt, () => {
         const [iStr, field] = el.dataset.bindNpc.split('.');
         const npc = mod.npcs[Number(iStr)];
         if (!npc) return;
@@ -2599,6 +2807,12 @@ function bindForgeEvents() {
           npc.knownFacts = el.value.split('\n').map((s) => s.trim()).filter(Boolean);
         } else if (field === 'affection') {
           npc.affection = Math.max(-100, Math.min(100, Number(el.value) || 0));
+        } else if (field === 'appearanceChapterIndex') {
+          const maxIdx = Math.max(0, (mod.chapters?.length || 1) - 1);
+          const parsed = Number(el.value);
+          npc.appearanceChapterIndex = Number.isFinite(parsed)
+            ? Math.max(0, Math.min(maxIdx, Math.round(parsed)))
+            : 0;
         } else {
           npc[field] = el.value;
         }
