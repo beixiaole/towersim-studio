@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>塔模拟 · TowerSim Studio v1.5</title>
+  <link rel="stylesheet" href="./css/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Level-1 Top Navigation Header (5 Tabs) -->
+    <header class="app-header">
+      <div class="header-left">
+        <div class="brand" id="brand-home" role="button" tabindex="0" title="返回「塔」模拟大厅">
+          <div class="brand-emblem" aria-hidden="true">
+            <svg viewBox="0 0 38 38" width="32" height="32" fill="none">
+              <defs>
+                <linearGradient id="towerGold" x1="6" y1="3" x2="32" y2="35" gradientUnits="userSpaceOnUse">
+                  <stop stop-color="#f9d89c" />
+                  <stop offset="0.55" stop-color="#e3a952" />
+                  <stop offset="1" stop-color="#a5722b" />
+                </linearGradient>
+                <linearGradient id="towerTeal" x1="12" y1="8" x2="26" y2="30" gradientUnits="userSpaceOnUse">
+                  <stop stop-color="#38d9c0" />
+                  <stop offset="1" stop-color="#6c8cff" />
+                </linearGradient>
+              </defs>
+              <!-- Faceted D20 / Hexagonal Halo -->
+              <polygon points="19,2 34,10.5 34,27.5 19,36 4,27.5 4,10.5" stroke="url(#towerGold)" stroke-width="1.5" fill="rgba(245,185,99,0.06)" />
+              <line x1="4" y1="10.5" x2="13.5" y2="16" stroke="rgba(108,140,255,0.45)" stroke-width="1" />
+              <line x1="34" y1="10.5" x2="24.5" y2="16" stroke="rgba(56,217,192,0.45)" stroke-width="1" />
+              <line x1="4" y1="27.5" x2="12" y2="27.5" stroke="rgba(245,185,99,0.35)" stroke-width="1" />
+              <line x1="34" y1="27.5" x2="26" y2="27.5" stroke="rgba(245,185,99,0.35)" stroke-width="1" />
+              <!-- Stylized Spire / Tower Silhouette -->
+              <path d="M19 6.5 L23 13 L21.8 13.8 L24.5 28.5 L26.5 30.5 L11.5 30.5 L13.5 28.5 L16.2 13.8 L15 13 Z" stroke="url(#towerGold)" stroke-width="1.5" fill="rgba(20,25,40,0.85)" stroke-linejoin="round" />
+              <!-- Tower Tier Lines & Glowing Core Die -->
+              <line x1="15.5" y1="18" x2="22.5" y2="18" stroke="url(#towerTeal)" stroke-width="1.2" />
+              <line x1="14.5" y1="23.5" x2="23.5" y2="23.5" stroke="rgba(245,185,99,0.55)" stroke-width="1.1" />
+              <polygon points="19,12.5 21.4,15.2 19,17.8 16.6,15.2" fill="url(#towerTeal)" />
+              <circle cx="19" cy="6.5" r="1.4" fill="#f9d89c" />
+            </svg>
+          </div>
+          <div class="brand-text">
+            <div class="brand-title-row">
+              <span class="brand-title">塔模拟</span>
+              <span class="brand-version">v1.5</span>
+            </div>
+            <span class="brand-sub">TowerSim Studio</span>
+          </div>
+        </div>
+      </div>
+
+      <nav class="nav-tabs" role="tablist" aria-label="主工作区导航">
+        <button type="button" class="nav-tab active" data-tab="tower" role="tab" aria-selected="true">
+          <span class="tab-icon" aria-hidden="true">🗼</span>
+          <span class="tab-label">塔</span>
+        </button>
+        <button type="button" class="nav-tab" data-tab="characters" role="tab" aria-selected="false">
+          <span class="tab-icon" aria-hidden="true">👤</span>
+          <span class="tab-label">人物卡</span>
+        </button>
+        <button type="button" class="nav-tab" data-tab="forge" role="tab" aria-selected="false">
+          <span class="tab-icon" aria-hidden="true">📚</span>
+          <span class="tab-label">原著铸模工坊</span>
+        </button>
+        <button type="button" class="nav-tab" data-tab="modules" role="tab" aria-selected="false">
+          <span class="tab-icon" aria-hidden="true">📦</span>
+          <span class="tab-label">模组库</span>
+        </button>
+        <button type="button" class="nav-tab" data-tab="settings" role="tab" aria-selected="false">
+          <span class="tab-icon" aria-hidden="true">🔌</span>
+          <span class="tab-label">API 与引擎配置</span>
+        </button>
+      </nav>
+
+      <div class="header-right">
+        <button
+          type="button"
+          id="quick-import-towersim-btn"
+          class="quick-import-btn"
+          title="点击导入 .towersim 模组包，或直接将文件拖拽到页面任意位置"
+        >
+          <span aria-hidden="true">📥</span>
+          <span class="quick-import-label">导入 .towersim</span>
+        </button>
+        <input
+          type="file"
+          id="global-towersim-file-input"
+          accept=".towersim,.json"
+          hidden
+        />
+        <button type="button" id="engine-status-pill" class="engine-status-pill mode-mock" title="点击前往 API 与引擎配置">
+          <span class="status-dot"></span>
+          <span class="status-text">离线演示模式</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Workspace Containers (Level-1 Views + Level-2 Simulation Workspace) -->
+    <main class="app-main">
+      <section id="view-tower" class="tab-view active" data-view="tower" role="tabpanel"></section>
+      <section id="view-characters" class="tab-view" data-view="characters" role="tabpanel" hidden></section>
+      <section id="view-sim" class="tab-view" data-view="sim" role="tabpanel" hidden></section>
+      <section id="view-forge" class="tab-view" data-view="forge" role="tabpanel" hidden></section>
+      <section id="view-modules" class="tab-view" data-view="modules" role="tabpanel" hidden></section>
+      <section id="view-settings" class="tab-view" data-view="settings" role="tabpanel" hidden></section>
+    </main>
+  </div>
+
+  <!-- Global Drag-and-Drop .towersim Overlay -->
+  <div id="towersim-drop-overlay" class="towersim-drop-overlay" aria-hidden="true">
+    <div class="towersim-drop-box">
+      <div class="towersim-drop-icon">🗼</div>
+      <div class="towersim-drop-title">松开鼠标导入 .towersim 模组包</div>
+      <div class="towersim-drop-sub">支持塔模拟 v1.5 便携格式（.towersim）与经典 JSON 模组，自动校验并导入模组库</div>
+    </div>
+  </div>
+
+  <!-- Toast Notification Container -->
+  <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
